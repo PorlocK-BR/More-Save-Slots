@@ -23,9 +23,9 @@ The normal save path is `<data>/7952987A/saves/<user>/<SCID>/`. Page one uses th
 
 The mod detects the language configured by Vodka (`LARP_GAME_LANGUAGE`) or the Windows user locale at startup, just as the title's runtime does. Supports English, French, German, Italian, Spanish (Spain and Latin America), Portuguese (Brazil and Portugal), Russian, Polish, Korean and Simplified/Traditional Chinese. On systems without a suitable CJK system font, the label falls back to English. The indicator scales to the current VISE viewport and anchors to the full viewport, 4.5% from the left and 1.4% from the bottom.
 
-### Known limitation
+### Overlay positioning
 
-With the official VISE renderer, a stretched game window whose aspect ratio differs from its render surface can place the indicator above the bottom edge. Save paging, saving and loading continue to work. The issue is in the VISE coordinate transform; the mod uses the official VISE API and does not require a modified VISE binary.
+VISE 0.9.1 includes the fix for positioning the page indicator in stretched and ultrawide windows ([VISE PR #363](https://github.com/letilav0/VISE/pull/363)). Update to the official VISE 0.9.1 or later to benefit from the fix. Older VISE versions may position the indicator above the bottom edge in stretched windows; save paging, saving and loading remain functional. The existing More Save Slots 1.0.0 binaries work with the official API.
 
 ### Removal
 
@@ -52,9 +52,9 @@ Cada save ocupa uma pasta em `<data>/7952987A/saves/<usuário>/<SCID>/`. Os nome
 
 O mod detecta o idioma configurado no Vodka ou o idioma do usuário do Windows na inicialização. São os 13 locais listados pelo Vodka. Para chinês e coreano, usa fontes do Windows; se a fonte não estiver disponível, exibe o texto em inglês. O indicador se ajusta à área de desenho atual, inclusive em modo janela.
 
-### Limitação conhecida
+### Posicionamento do indicador
 
-No VISE oficial, uma janela esticada com proporção diferente da superfície de renderização pode deslocar o indicador para cima do rodapé. A paginação, o salvamento e o carregamento continuam funcionando. O mod utiliza a API oficial do VISE e funciona com sua versão oficial.
+O VISE 0.9.1 inclui a correção do posicionamento do indicador de páginas em janelas esticadas e ultrawide ([PR #363 do VISE](https://github.com/letilav0/VISE/pull/363)). Atualize para o VISE oficial 0.9.1 ou posterior para obter a correção. Em versões anteriores, o indicador pode ficar acima do rodapé em janelas esticadas; a paginação, o salvamento e o carregamento continuam funcionando. Os binários existentes do More Save Slots 1.0.0 usam a API oficial.
 
 Para remover, feche o jogo e arquive os containers adicionais `SPG<page>SARC...` fora da pasta de saves antes de retirar os dois binários. Seus saves da página 1 e o autosave continuarão acessíveis normalmente.
 

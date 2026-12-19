@@ -8,4 +8,4 @@
 
 Download `MoreSaveSlots-v1.0.0-Windows.zip`, extract both folders beside the Vodka executable, and start normally with VISE enabled. Existing saves do not require conversion. The archive contains only two mod binaries and documentation with license notices. A SHA-256 checksum is attached.
 
-**Known limitation:** on official VISE, a game window stretched to a different aspect ratio from its render surface may move the indicator above the bottom edge. Save paging and save/load remain functional. The mod does not require a modified version of VISE.
+**Overlay positioning update:** official [VISE 0.9.1](https://github.com/letilav0/VISE/releases/tag/v0.9.1) includes the stretched/ultrawide window fix contributed in [PR #363](https://github.com/letilav0/VISE/pull/363). Upgrade VISE to 0.9.1 or later to benefit from the fix with the existing More Save Slots 1.0.0 binaries. On older VISE versions, the indicator may appear above the bottom edge in stretched windows; save paging and save/load remain functional.
