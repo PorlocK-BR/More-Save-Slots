@@ -1,0 +1,9 @@
+/build-manual/
+/build/
+/dist/
+*.obj
+*.pdb
+*.lib
+*.exp
+*.zip
+*.log
