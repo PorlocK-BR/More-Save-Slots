@@ -1,10 +1,26 @@
 # More Save Slots — 1.0.0
 
-Windows x64 · Vodka 0.7.7 / 0.8.1 · title build 1.0.2.1 · VISE ABI 1.4 or newer required (tested with VISE 0.6.2)
+Windows x64 · Title build 1.0.2.1 · VISE ABI 1.4 or newer required
+
+![More Save Slots – 120 manual save slots across 8 pages](media/More-Save-Slots.gif)
 
 ## English
 
 Adds eight pages of 15 manual save slots to the game's existing save and load menus (120 slots in total, plus the shared autosave). Use Q/E on keyboard, LB/RB on Xbox or L1/R1 on PlayStation. The indicator follows the active input device and game language.
+
+### Features
+
+- Up to 480 manual save slots (32 configurable pages).
+- Seamless page switching directly within the original save and load menus.
+- Keyboard, Xbox and PlayStation controller support.
+- Automatic input prompts and language detection.
+- Support for 13 game languages.
+- Existing saves are preserved on page 1.
+- Shared autosave across all pages.
+- No installer, scripts or administrator privileges required.
+- Open-source under the MIT license.
+
+Tested with Vodka versions 0.7.7 through 0.9.0. May also work with other VISE-compatible projects, although compatibility has not yet been verified.
 
 ### Manual installation
 
@@ -34,6 +50,20 @@ Close the game. Archive the extra `SPG<page>SARC...` containers outside the save
 ## Português
 
 Adiciona oito páginas de 15 slots manuais nos menus originais de Salvar e Carregar, totalizando 120 slots e um autosave compartilhado. Use Q/E, LB/RB ou L1/R1. Os indicadores acompanham o último dispositivo utilizado e o idioma escolhido no Vodka.
+
+### Recursos
+
+- Até 480 slots de salvamento manual (32 páginas configuráveis).
+- Troca de páginas diretamente nos menus originais de Salvar e Carregar.
+- Suporte a teclado e controles Xbox e PlayStation.
+- Detecção automática do dispositivo de entrada e do idioma.
+- Suporte aos 13 idiomas do jogo.
+- Saves existentes preservados na página 1.
+- Autosave compartilhado entre todas as páginas.
+- Dispensa instalador, scripts ou privilégios de administrador.
+- Código aberto sob a licença MIT.
+
+Testado nas versões do Vodka de 0.7.7 a 0.9.0. Também pode funcionar em outros projetos compatíveis com o VISE, cuja compatibilidade ainda não foi verificada.
 
 ### Instalação manual
 
@@ -120,9 +150,10 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-================================================================================
+---
+
 Portions of this software are Copyright (c) 2008-2009, Vyacheslav Patkov.
-================================================================================
+
 Hacker Disassembler Engine 32 C
 Copyright (c) 2008-2009, Vyacheslav Patkov.
 All rights reserved.
