@@ -10,12 +10,14 @@
 #include <string>
 #include <vector>
 
-using MenuState=unsigned(*)();
-using DirectTick=void(*)();
+extern "C" unsigned SavePagesMenuState();
+extern "C" void SavePagesDirectTick();
+bool SavePagesStart(const vise_host_api_v1* host);
+void SavePagesStop();
+bool SavePagesConflict();
+void SavePagesKeyEvent(uint32_t key,int32_t down,uint32_t modifiers);
 static const vise_host_api_v1* api=nullptr;
-static vise_handle_t hud{}, tick{};
-static MenuState menu_state=nullptr;
-static DirectTick direct=nullptr;
+static vise_handle_t hud{}, tick{}, key_events{};
 static vise_str_view_t view(const char* text){return {text,strlen(text)};}
 
 struct Language {
@@ -118,20 +120,12 @@ struct RasterLabel {
 };
 static RasterLabel raster, widest_raster;
 
-static void VISE_CALL on_tick(void*,double) {
-    if(!direct) {
-        auto mod=GetModuleHandleW(L"MoreSaveSlots.dll");
-        if(mod) direct=reinterpret_cast<DirectTick>(GetProcAddress(mod,"SavePagesDirectTick"));
-    }
-    if(direct) direct();
+static void VISE_CALL on_tick(void*,double) { SavePagesDirectTick(); }
+static void VISE_CALL on_key(void*,uint32_t key,int32_t down,uint32_t modifiers) {
+    SavePagesKeyEvent(key,down,modifiers);
 }
 static void VISE_CALL on_hud(void*,const vise_draw_api_v1* draw) {
-    if(!menu_state) {
-        auto mod=GetModuleHandleW(L"MoreSaveSlots.dll");
-        if(mod) menu_state=reinterpret_cast<MenuState>(GetProcAddress(mod,"SavePagesMenuState"));
-        if(!menu_state) return;
-    }
-    const unsigned state=menu_state(),page=state&255,count=(state>>8)&255,style=(state>>16)&3;
+    const unsigned state=SavePagesMenuState(),page=state&255,count=(state>>8)&255,style=(state>>16)&3;
     if(page<1 || page>count || !draw || !draw->draw_rect || !draw->draw_text || !draw->measure_text) return;
     const float w=draw->viewport_width,h=draw->viewport_height;
     if(!std::isfinite(w) || !std::isfinite(h) || w<=0 || h<=0) return;
@@ -179,19 +173,33 @@ static void VISE_CALL on_hud(void*,const vise_draw_api_v1* draw) {
     key(lx+label_w+gap,right,page<count);
 }
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info) {
-    if(!host || !info || host->abi_major!=1 || host->abi_minor<4 || host->size<offsetof(vise_host_api_v1,unregister_hud)+sizeof(host->unregister_hud)) return VISE_ERR_ABI_MISMATCH;
-    *info={sizeof(*info),1,0,view("More Save Slots"),view("1.0.0"),view("More Save Slots")};
-    if(!host->register_hud || !host->unregister_hud || !host->register_tick || !host->unregister_tick || !host->log) return VISE_ERR_INVALID_ARG;
+    if(!host || !info || host->abi_major!=1 || host->abi_minor<6 ||
+       host->size<offsetof(vise_host_api_v1,unregister_hook)+sizeof(host->unregister_hook)) return VISE_ERR_ABI_MISMATCH;
+    *info={sizeof(*info),1,6,view("More Save Slots"),view("1.1.1-experimental"),view("More Save Slots")};
+    if(!host->register_hud || !host->unregister_hud || !host->register_tick || !host->unregister_tick ||
+       !host->register_key || !host->unregister_key || !host->target_image || !host->query_capability ||
+       !host->register_hook || !host->unregister_hook || !host->log) return VISE_ERR_INVALID_ARG;
+    int32_t hooks_available=0;
+    if(host->query_capability(host->ctx,view("hooks"),&hooks_available)!=VISE_OK || !hooks_available) return VISE_ERR_NOT_SUPPORTED;
+    if(SavePagesConflict()) return VISE_ERR_ALREADY_REGISTERED;
     api=host;
     language=language_for(game_locale());
     auto status=host->register_tick(host->ctx,on_tick,nullptr,&tick);
     if(status!=VISE_OK){api=nullptr;return status;}
     status=host->register_hud(host->ctx,on_hud,nullptr,&hud);
     if(status!=VISE_OK){host->unregister_tick(host->ctx,tick);tick={};api=nullptr;return status;}
-    host->log(host->ctx,VISE_LOG_INFO,view("More Save Slots: HUD and tick registered"));
+    status=host->register_key(host->ctx,on_key,nullptr,&key_events);
+    if(status!=VISE_OK){host->unregister_hud(host->ctx,hud);host->unregister_tick(host->ctx,tick);hud={};tick={};api=nullptr;return status;}
+    if(SavePagesStart(host)) host->log(host->ctx,VISE_LOG_INFO,view("More Save Slots: VISE hooks, HUD, tick and keyboard registered"));
+    else host->log(host->ctx,VISE_LOG_WARN,view("More Save Slots: paging disabled, save page 1 only; see MoreSaveSlots.log"));
     return VISE_OK;
 }
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
-    if(api && api==host){if(hud.id)host->unregister_hud(host->ctx,hud);if(tick.id)host->unregister_tick(host->ctx,tick);}
-    api=nullptr;menu_state=nullptr;direct=nullptr;hud={};tick={};
+    if(api && api==host){
+        SavePagesStop();
+        if(key_events.id)host->unregister_key(host->ctx,key_events);
+        if(hud.id)host->unregister_hud(host->ctx,hud);
+        if(tick.id)host->unregister_tick(host->ctx,tick);
+    }
+    api=nullptr;key_events={};hud={};tick={};
 }

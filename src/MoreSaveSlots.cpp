@@ -1,8 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <psapi.h>
+#include <vise.h>
 #include <MinHook.h>
+#include <type_traits>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <Xinput.h>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include "hid_gamepad.hpp"
 
 // Live save banks for the title build 1.0.2.1. The original XGameSave APIs
@@ -27,6 +29,7 @@ static std::atomic<unsigned> last_operation_result{UINT_MAX};
 static constexpr unsigned MAX_PAGES=32;
 static unsigned page_count=8;
 static std::atomic<unsigned> active_page{1};
+static unsigned initial_page_pending=1; // protected by page_lock; consumed by the first verified enumeration
 static std::atomic<unsigned> requested_page{1};
 static std::atomic<bool> refreshing{false};
 static std::atomic<unsigned> enumerated_page{0};
@@ -44,12 +47,15 @@ static void* open_menu=nullptr;
 static uintptr_t open_vtable=0;
 static uintptr_t list_vtable=0;
 static unsigned menu_epoch=0;
+// A confirmed deletion runs some frames later, under the page that is active
+// then. Protected by page_lock: no page change may land in between.
+static bool delete_pending=false;
+static bool delete_from_load=false;
+static ULONGLONG delete_since=0;
+static unsigned selected_page=0; // page shown when the player last picked a row
 static std::atomic<bool> direct_disabled{false};
 static thread_local unsigned native_ui_depth=0;
-static std::atomic<uintptr_t> menu_script{0};
-static std::atomic<unsigned> menu_script_hash{0};
 static std::atomic<ULONGLONG> request_time{0};
-static std::atomic<ULONGLONG> last_dispatch_report{0};
 static std::atomic<ULONGLONG> last_input_report{0};
 
 
@@ -75,12 +81,20 @@ static void log(const char* format, ...) {
     ReleaseSRWLockExclusive(&log_lock);
 }
 
+// The title runs in this process. Guard reads because the game can replace
+// or release UI objects between observations.
+static bool copy_game_memory(void* destination, uintptr_t address, size_t length) noexcept {
+    __try {
+        std::memcpy(destination,reinterpret_cast<const void*>(address),length);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 template<typename T> static T read(uintptr_t address, T fallback = T{}) {
+    static_assert(std::is_trivially_copyable_v<T>);
     T value{};
-    SIZE_T count = 0;
-    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(address), &value,
-        sizeof(value), &count) && count == sizeof(value)) return value;
-    return fallback;
+    return copy_game_memory(&value,address,sizeof(value)) ? value : fallback;
 }
 // The VM wrapper sets the current scrThread in title TLS before invoking
 // the interpreter. The same TLS is present in the native menu callbacks.
@@ -88,24 +102,6 @@ static uintptr_t title_tls_block() {
     const auto tls_array=static_cast<uintptr_t>(__readgsqword(0x58));
     return tls_array ? read<uintptr_t>(tls_array) : 0;
 }
-static uintptr_t current_script() {
-    const auto title_tls=title_tls_block();
-    return title_tls ? read<uintptr_t>(title_tls+0x1478) : 0;
-}
-static unsigned script_hash(uintptr_t vm) {
-    if (!vm || read<unsigned char>(vm+0x10,255)!=1) return 0;
-    const auto owner=read<uintptr_t>(vm+8);
-    return owner ? read<unsigned>(owner+0x2b8) : 0;
-}
-static void capture_menu_script() {
-    const auto vm=current_script();
-    const auto hash=script_hash(vm);
-    if (hash && (menu_script.load()!=vm || menu_script_hash.load()!=hash)) {
-        menu_script.store(vm); menu_script_hash.store(hash);
-        log("menu script captured vm=%p hash=%08x",reinterpret_cast<void*>(vm),hash);
-    }
-}
-static void clear_menu_script() { menu_script.store(0); menu_script_hash.store(0); }
 static unsigned phase() { return read<unsigned>(base + 0x78b4ac0, UINT_MAX); }
 static unsigned operation() { return read<unsigned>(base + 0x78ccaec, UINT_MAX); }
 static unsigned mode(void* menu) { return read<unsigned>(reinterpret_cast<uintptr_t>(menu) + 0x208, UINT_MAX); }
@@ -169,9 +165,28 @@ static bool filter(const ContainerInfo* info, void* user) {
     if (manual(name) && session.page!=1) return true;
     return session.callback(info, session.context);
 }
+// The four XGameSave detours below never test `ready`. While the title may hold
+// a list of page N, every name must keep mapping to page N, also after VISE has
+// stopped this plugin. Before startup finishes, active_page is 1 and they only
+// hide the reserved containers.
 static int32_t containers(void* provider, void* context, Callback cb) {
     if (!cb) return original_containers(provider,context,cb);
-    Enumeration session{context,cb,active_page.load()};
+    // Restore the saved page only on the title's first enumeration, and only
+    // when the complete hook set is live. If the title listed page 1 earlier,
+    // stay there: a later enumeration can belong to a save or a deletion.
+    AcquireSRWLockExclusive(&page_lock);
+    if (initial_page_pending!=0) {
+        const unsigned page=initial_page_pending;
+        initial_page_pending=0;
+        if (ready.load()) {
+            active_page.store(page);
+            requested_page.store(page);
+            log("startup page restored for first native enumeration: %u",page);
+        } else log("title enumerated before startup finished; staying on page 1");
+    }
+    const unsigned enumeration_page=active_page.load();
+    ReleaseSRWLockExclusive(&page_lock);
+    Enumeration session{context,cb,enumeration_page};
     log("enumerating bank page=%u",session.page);
     auto result=original_containers(provider,&session,filter);
     if (result>=0) enumerated_page.store(session.page);
@@ -189,10 +204,33 @@ static int32_t create(void* provider, const char* name, void** out) {
     if (actual!=name) log("create %s -> %s",name,actual);
     return original_create(provider,actual,out);
 }
+static void finish_delete(const char* why) {
+    AcquireSRWLockExclusive(&page_lock);
+    const bool was=delete_pending;
+    delete_pending=false;
+    ReleaseSRWLockExclusive(&page_lock);
+    if (was) log("page changes allowed again: deletion %s",why);
+}
+// Call with page_lock held. The deletion normally reaches erase() in about
+// 0.1 s. If the title drops it, release the block only after 10 s and only
+// once its scheduler no longer reports the queued state (Load 7, Save 17).
+static bool delete_blocks_page() {
+    if (!delete_pending) return false;
+    if (GetTickCount64()<delete_since+10000) return true;
+    const unsigned task=read<unsigned>(base+(delete_from_load ? 0x78cb764 : 0x78cb7f4),UINT_MAX);
+    if (task==(delete_from_load ? 7u : 17u) || phase()!=7 || operation()!=0) return true;
+    delete_pending=false;
+    log("page changes allowed again: deletion never started");
+    return false;
+}
 static int32_t erase(void* provider, const char* name, void* block) {
     char physical[16]; const char* actual=mapped(name,active_page.load(),physical);
-    if (actual!=name) log("delete %s -> %s",name,actual);
-    return original_delete(provider,actual,block);
+    log("delete wrapper page=%u name=%s mapped=%s provider=%p async=%p",active_page.load(),name?name:"(null)",actual?actual:"(null)",provider,block);
+    const auto result=original_delete(provider,actual,block);
+    log("delete wrapper result=0x%08x",static_cast<unsigned>(result));
+    // The physical name has been handed over; later page changes cannot alter it.
+    if (manual(name)) finish_delete("sent");
+    return result;
 }
 static bool persist_page(unsigned page) {
     wchar_t temp[32768];
@@ -227,8 +265,9 @@ static void apply_page_on_reset(uintptr_t caller) {
     AcquireSRWLockExclusive(&page_lock);
     unsigned next=requested_page.load();
     unsigned old=active_page.load();
-    if (next!=old) {
+    if (next!=old && !delete_blocks_page()) {
         if (persist_page(next)) {
+            initial_page_pending=0;
             enumerated_page.store(0);
             refreshing.store(true);
             active_page.store(next);
@@ -259,6 +298,7 @@ static Mode original_highlight;
 
 
 static unsigned step() {
+    if (!ready.load()) { return original_step(); }
     unsigned before = phase();
     if (last_step.exchange(before) != before) state("enum step enter");
     unsigned result = original_step();
@@ -271,6 +311,7 @@ static unsigned step() {
     return result;
 }
 static void reset() {
+    if (!ready.load()) { original_reset(); return; }
     ++reset_epoch;
     auto caller=reinterpret_cast<uintptr_t>(_ReturnAddress())-base;
     log("enum reset caller=+%llx reason=%u",static_cast<unsigned long long>(caller),read<unsigned>(base+0x9df77c4,UINT_MAX));
@@ -280,6 +321,7 @@ static void reset() {
     state("enum reset exit");
 }
 static unsigned op() {
+    if (!ready.load()) { return original_operation(); }
     unsigned before = operation();
     if (last_operation.exchange(before) != before) state("operation enter");
     unsigned result = original_operation();
@@ -290,44 +332,66 @@ static unsigned op() {
     return result;
 }
 static bool enumerate() {
+    if (!ready.load()) { return original_enum(); }
     state("container query enter");
     bool result = original_enum();
     log("container query exit result=%u state=%u", static_cast<unsigned>(result), phase());
     return result;
 }
 static void populate(void* menu) {
+    if (!ready.load()) { original_populate(menu); return; }
     EnterCriticalSection(&menu_lock);
-    log("populate enter menu=%p mode=%u state=%u operation=%u", menu, mode(menu), phase(), operation());
-    ++native_ui_depth;
-    original_populate(menu);
-    --native_ui_depth;
-    if (phase()==7 && operation()==0 && mode(menu)<=1
-        && enumerated_page.load()==active_page.load() && refreshing.exchange(false))
-        log("menu refreshed page=%u mode=%u",active_page.load(),mode(menu));
-    if (phase()==7 && operation()==0 && mode(menu)<=1) {
-        open_menu=menu;
-        open_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu));
-        list_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu)+0xd8);
-        ++menu_epoch;
-        displayed_page.store(active_page.load());
-        menu_visible.store(true);
-        capture_menu_script();
-        log("native menu open %p mode=%u reason=%u rows=%u",menu,mode(menu),
-            read<unsigned>(base+0x9df77c4,UINT_MAX),read<unsigned>(reinterpret_cast<uintptr_t>(menu)+0xf4,UINT_MAX));
+    __try {
+        log("populate enter menu=%p mode=%u state=%u operation=%u", menu, mode(menu), phase(), operation());
+        ++native_ui_depth;
+        __try { original_populate(menu); }
+        __finally { --native_ui_depth; }
+        if (phase()==7 && operation()==0 && mode(menu)<=1
+            && enumerated_page.load()==active_page.load() && refreshing.exchange(false))
+            log("menu refreshed page=%u mode=%u",active_page.load(),mode(menu));
+        if (phase()==7 && operation()==0 && mode(menu)<=1) {
+            if (enumerated_page.load()!=active_page.load()) {
+                open_menu=nullptr;
+                ++menu_epoch;
+                menu_visible.store(false);
+                refreshing.store(true);
+                log("native menu list is not confirmed for the active page; reopen to refresh");
+                return;
+            }
+            open_menu=menu;
+            open_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu));
+            list_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu)+0xd8);
+            ++menu_epoch;
+            displayed_page.store(active_page.load());
+            menu_visible.store(true);
+            log("native menu open %p mode=%u reason=%u rows=%u",menu,mode(menu),
+                read<unsigned>(base+0x9df77c4,UINT_MAX),read<unsigned>(reinterpret_cast<uintptr_t>(menu)+0xf4,UINT_MAX));
+        }
+        log("populate exit menu=%p mode=%u state=%u operation=%u", menu, mode(menu), phase(), operation());
+    } __finally {
+        LeaveCriticalSection(&menu_lock);
     }
-    log("populate exit menu=%p mode=%u state=%u operation=%u", menu, mode(menu), phase(), operation());
-    LeaveCriticalSection(&menu_lock);
 }
+
 static void set_mode(void* menu, unsigned value) {
+    if (!ready.load()) { original_mode(menu,value); return; }
     EnterCriticalSection(&menu_lock);
-    if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); clear_menu_script(); }
-    log("menu mode menu=%p old=%u new=%u state=%u operation=%u", menu, mode(menu), value, phase(), operation());
-    original_mode(menu, value);
-    LeaveCriticalSection(&menu_lock);
+    __try {
+        if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); }
+        log("menu mode menu=%p old=%u new=%u state=%u operation=%u", menu, mode(menu), value, phase(), operation());
+        original_mode(menu, value);
+    } __finally {
+        LeaveCriticalSection(&menu_lock);
+    }
 }
+
 static void select_slot(void* menu, void* event) {
+    if (!ready.load()) { original_select(menu,event); return; }
     auto row = read<unsigned>(reinterpret_cast<uintptr_t>(event) + 0x28, UINT_MAX);
-    log("select row=%u menu=%p mode=%u state=%u operation=%u", row, menu, mode(menu), phase(), operation());
+    const auto action=read<uintptr_t>(reinterpret_cast<uintptr_t>(event)+0x18,UINTPTR_MAX);
+    log("select row=%u action=%s menu=%p mode=%u state=%u operation=%u load task=%u save task=%u", row,
+        action==UINTPTR_MAX ? "unknown" : action ? "alternate" : "primary", menu, mode(menu), phase(), operation(),
+        read<unsigned>(base+0x78cb764,UINT_MAX),read<unsigned>(base+0x78cb7f4,UINT_MAX));
     AcquireSRWLockExclusive(&page_lock);
     // Once a bank has actually changed, wait for its native list to finish.
     if (refreshing.load() || GetTickCount64()<selection_after.load()) {
@@ -342,9 +406,10 @@ static void select_slot(void* menu, void* event) {
         requested_page.store(current);
         log("queued page canceled by selection in visible page=%u",current);
     }
+    selected_page=current;
     ReleaseSRWLockExclusive(&page_lock);
     EnterCriticalSection(&menu_lock);
-    if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); clear_menu_script(); }
+    if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); }
     LeaveCriticalSection(&menu_lock);
     original_select(menu, event);
     state("select returned");
@@ -352,47 +417,59 @@ static void select_slot(void* menu, void* event) {
 
 // UI lifecycle and row events. Native calls keep ownership of the row objects.
 static void clear_menu(void* menu) {
+    if (!ready.load()) { original_clear(menu); return; }
     EnterCriticalSection(&menu_lock);
-    if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); clear_menu_script(); log("native menu closed or cleared %p",menu); }
-    ++native_ui_depth;
-    original_clear(menu);
-    --native_ui_depth;
-    LeaveCriticalSection(&menu_lock);
-}
-static void update_row(void* menu, void* event) {
-    EnterCriticalSection(&menu_lock);
-    log("native row update menu=%p mode=%u slot=%u",menu,mode(menu),read<unsigned>(reinterpret_cast<uintptr_t>(event)+0x10,UINT_MAX));
-    ++native_ui_depth;
-    original_update_row(menu,event);
-    --native_ui_depth;
-    LeaveCriticalSection(&menu_lock);
-}
-extern "C" __declspec(dllexport) void SavePagesDirectTick();
-static void highlight(void* menu, unsigned row) {
-    EnterCriticalSection(&menu_lock);
-    const bool was_open=open_menu==menu && native_ui_depth==0;
-    ++native_ui_depth;
-    original_highlight(menu,row);
-    --native_ui_depth;
-    // The title can keep this menu object after a canceled confirmation dialog.
-    if (phase()==7 && operation()==0 && mode(menu)<=1 && open_menu!=menu && !refreshing.load()) {
-        open_menu=menu;
-        open_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu));
-        list_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu)+0xd8);
-        ++menu_epoch;
-        displayed_page.store(active_page.load());
-        menu_visible.store(true);
+    __try {
+        if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); log("native menu closed or cleared %p",menu); }
+        ++native_ui_depth;
+        __try { original_clear(menu); }
+        __finally { --native_ui_depth; }
+    } __finally {
+        LeaveCriticalSection(&menu_lock);
     }
-    if (open_menu==menu && !refreshing.load()) capture_menu_script();
-    LeaveCriticalSection(&menu_lock);
-    // A real menu navigation event also provides a title-thread opportunity
-    // if the gameplay script tick is suspended while paused.
-    if (was_open && !refreshing.load() && requested_page.load()!=active_page.load()) SavePagesDirectTick();
+}
+
+static void update_row(void* menu, void* event) {
+    if (!ready.load()) { original_update_row(menu,event); return; }
+    EnterCriticalSection(&menu_lock);
+    __try {
+        log("native row update menu=%p mode=%u slot=%u",menu,mode(menu),read<unsigned>(reinterpret_cast<uintptr_t>(event)+0x10,UINT_MAX));
+        ++native_ui_depth;
+        __try { original_update_row(menu,event); }
+        __finally { --native_ui_depth; }
+    } __finally {
+        LeaveCriticalSection(&menu_lock);
+    }
+}
+
+extern "C" void SavePagesDirectTick();
+static void highlight(void* menu, unsigned row) {
+    if (!ready.load()) { original_highlight(menu,row); return; }
+    EnterCriticalSection(&menu_lock);
+    __try {
+        ++native_ui_depth;
+        __try { original_highlight(menu,row); }
+        __finally { --native_ui_depth; }
+        // The title can keep this menu object after a canceled confirmation dialog.
+        if (phase()==7 && operation()==0 && mode(menu)<=1 && open_menu!=menu && !refreshing.load() && enumerated_page.load()==active_page.load()) {
+            open_menu=menu;
+            open_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu));
+            list_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu)+0xd8);
+            ++menu_epoch;
+            displayed_page.store(active_page.load());
+            menu_visible.store(true);
+        }
+    } __finally {
+        LeaveCriticalSection(&menu_lock);
+    }
 }
 
 struct Signature { unsigned rva; const char* bytes; size_t size; const char* name; };
 #define SIG(rva, bytes, name) {rva, bytes, sizeof(bytes)-1, name}
 static Signature direct_functions[]={
+    // Verify the native reason setter's RIP-relative target before clearing
+    // that same field at the end of a query owned by this mod.
+    SIG(0x2894210,"\x89\x0d\xae\x35\x56\x07\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc","set native operation reason"),
     SIG(0x289a470,"\x56\x48\x83\xec\x20\x48\x89\xce\xe8\x73\xa4\xff\xff\xe8\x2e\x1e","begin query"),
     SIG(0x289a4d0,"\x56\x48\x83\xec\x20\x48\x89\xce\xe8\x83\x98\xff\xff\x83\xf8\x02","poll query"),
     SIG(0x289ce60,"\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53\x48\x81\xec\xc8","sort slots"),
@@ -402,9 +479,9 @@ static Signature direct_functions[]={
 };
 static bool verify_direct(uintptr_t candidate) {
     for (auto& f:direct_functions) {
-        char observed[16]{}; SIZE_T n=0;
-        if (!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(candidate+f.rva),observed,f.size,&n)
-            || n!=f.size || memcmp(observed,f.bytes,n)!=0) { log("direct signature mismatch %s +%x",f.name,f.rva); return false; }
+        char observed[16]{};
+        if (!copy_game_memory(observed,candidate+f.rva,f.size)
+            || memcmp(observed,f.bytes,f.size)!=0) { log("direct signature mismatch %s +%x",f.name,f.rva); return false; }
     }
     return true;
 }
@@ -478,7 +555,24 @@ static bool direct_query(unsigned menu_mode) {
             log("direct query interrupted by native operation/reset"); return false;
         }
         unsigned result=fn<unsigned(*)(void*)>(0x289a4d0)(task);
-        if (result==0) return phase()==7 && enumerated_page.load()==active_page.load();
+        if (result==0) {
+            if (phase()!=7 || enumerated_page.load()!=active_page.load() ||
+                operation()!=0 || reset_epoch.load()!=initial_epoch) return false;
+            // The native menu clears its reason when its successful query
+            // finishes. The synthetic polling path otherwise leaves reason
+            // 1/2 set, so the game refuses to start deletion (reason 13/14).
+            // Compare-exchange only our expected reason: another native
+            // operation may have acquired the field after the last poll.
+            const LONG expected=menu_mode==1 ? 1 : 2;
+            const auto previous=InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(base+0x9df77c4),0,expected);
+            if (previous!=expected && previous!=0) {
+                log("direct query reason changed unexpectedly to %u",static_cast<unsigned>(previous));
+                return false;
+            }
+            log("direct query finished; native reason %u -> 0",static_cast<unsigned>(previous));
+            return operation()==0 && reset_epoch.load()==initial_epoch;
+        }
         if (result==2) { log("direct query native error"); return false; }
         Sleep(1);
     }
@@ -493,8 +587,8 @@ static bool guarded_rebuild(void* menu,unsigned menu_mode) {
     __try { return rebuild_list(menu,menu_mode); }
     __except(EXCEPTION_EXECUTE_HANDLER) { log("direct rebuild fault=%08x",GetExceptionCode()); return false; }
 }
-extern "C" __declspec(dllexport) void SavePagesDirectTick() {
-    if (!ready.load() || direct_disabled || refreshing.load() || requested_page.load()==active_page.load()) return;
+extern "C" void SavePagesDirectTick() {
+    if (!ready.load() || direct_disabled || refreshing.load() || native_ui_depth!=0 || requested_page.load()==active_page.load()) return;
     if (phase()!=7 || operation()!=0 || !TryEnterCriticalSection(&menu_lock)) return;
     void* menu=open_menu;
     unsigned epoch=menu_epoch, menu_mode=menu ? mode(menu) : UINT_MAX;
@@ -508,21 +602,26 @@ extern "C" __declspec(dllexport) void SavePagesDirectTick() {
     // held while calling any native routine or waiting for its query.
     AcquireSRWLockExclusive(&page_lock);
     unsigned old=active_page.load(), next=requested_page.load();
-    if (next==old || refreshing.load() || phase()!=7 || operation()!=0) {
+    if (next==old || refreshing.load() || phase()!=7 || operation()!=0 || delete_blocks_page()) {
         ReleaseSRWLockExclusive(&page_lock); LeaveCriticalSection(&menu_lock); return;
     }
     if (!persist_page(next)) {
         requested_page.store(old); ReleaseSRWLockExclusive(&page_lock); LeaveCriticalSection(&menu_lock);
         log("direct page persist failed"); return;
     }
+    initial_page_pending=0;
     enumerated_page.store(0); refreshing.store(true); active_page.store(next);
     ReleaseSRWLockExclusive(&page_lock);
     LeaveCriticalSection(&menu_lock);
     log("direct page committed %u -> %u mode=%u old rows=%u",old,next,menu_mode,oldcount);
-    if (!guarded_query(menu_mode)) { direct_disabled=true; log("direct refresh failed; reopen menu for native refresh"); return; }
+    const auto query_started=GetTickCount64();
+    const bool query_ok=guarded_query(menu_mode);
+    log("direct query duration=%llu ms result=%s",static_cast<unsigned long long>(GetTickCount64()-query_started),query_ok ? "ok" : "failed");
+    if (!query_ok) { direct_disabled=true; log("direct refresh failed; reopen menu for native refresh"); return; }
+    bool ok=false;
     EnterCriticalSection(&menu_lock);
-    bool ok=valid_open(menu,epoch,menu_mode) && guarded_rebuild(menu,menu_mode);
-    LeaveCriticalSection(&menu_lock);
+    __try { ok=valid_open(menu,epoch,menu_mode) && guarded_rebuild(menu,menu_mode); }
+    __finally { LeaveCriticalSection(&menu_lock); }
     if (!ok) { direct_disabled=true; log("direct UI refresh failed; reopen menu for native refresh"); return; }
     selection_after.store(GetTickCount64()+250);
     displayed_page.store(next);
@@ -530,40 +629,9 @@ extern "C" __declspec(dllexport) void SavePagesDirectTick() {
     log("direct menu refreshed page=%u mode=%u",next,menu_mode);
 }
 
-// This five-byte native thunk reaches the interpreter entry already hooked
-// by VISE. Hook the thunk separately, preserving VISE's own detour and the
-// script's current title TLS. The pause/UI scripts call it even when the
-// rich gameplay script selected by VISE is suspended.
-static Menu original_script_dispatch;
-static void script_dispatch(void* vm) {
-    if (ready.load() && !direct_disabled.load() && !refreshing.load()
-        && requested_page.load()!=active_page.load() && native_ui_depth==0) {
-        const auto vm_address=reinterpret_cast<uintptr_t>(vm);
-        const auto caller=reinterpret_cast<uintptr_t>(_ReturnAddress())-base;
-        if (caller==0x3de2054 && current_script()==vm_address) {
-            const auto hash=script_hash(vm_address);
-            const auto expected=menu_script_hash.load();
-            const auto now=GetTickCount64();
-            const auto requested_at=request_time.load();
-            // Prefer the script that populated the menu. A different live VM
-            // on a title thread is eligible after a short grace period; the UI
-            // binding target is global and DirectTick checks the open menu.
-            if (hash && (vm_address==menu_script.load() || (expected && hash==expected)
-                         || (requested_at && now>=requested_at+150))) {
-                if (phase()==7 && operation()==0) {
-                    if (last_dispatch_report.exchange(requested_at)!=requested_at)
-                        log("script dispatch handles page request vm=%p hash=%08x menu_hash=%08x",vm,hash,expected);
-                    SavePagesDirectTick();
-                }
-            }
-        }
-    }
-    original_script_dispatch(vm);
-}
-
 // The game also updates its input job while the pause screen is idle.
 // Hook its outer wrapper, after it returns and releases its input locks.
-// This is the fallback when there is no running VM in a completely empty page.
+// This also refreshes pages while the VISE script tick is suspended.
 static Reset original_input_frame;
 static void input_frame() {
     original_input_frame();
@@ -578,19 +646,84 @@ static void input_frame() {
     SavePagesDirectTick();
 }
 
+// The confirmation handler queues this native delete task. Observe the
+// actual scheduler state and the lower-level request separately; both
+// originals retain ownership of the deletion and its completion.
+using DeleteRequest=bool (*)(unsigned);
+using DeleteTask=bool (*)(void*);
+static DeleteRequest original_delete_request, original_load_delete_request;
+static DeleteTask original_delete_task;
+// Refuse a deletion whose list no longer matches the active page; the title
+// already handles a refusal, since its own function refuses while it is busy.
+static bool begin_delete(bool from_load, unsigned slot) {
+    AcquireSRWLockExclusive(&page_lock);
+    const unsigned current=active_page.load(), picked=selected_page;
+    const bool safe=!refreshing.load() && (picked==0 || picked==current);
+    if (safe) {
+        requested_page.store(current);
+        delete_pending=true; delete_from_load=from_load; delete_since=GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&page_lock);
+    if (!safe) log("delete refused slot=%u: picked on page=%u, active page=%u",slot,picked,current);
+    return safe;
+}
+static bool delete_request(unsigned slot) {
+    if (!ready.load()) return original_delete_request(slot);
+    const auto task_before=read<unsigned>(base+0x78cb7f4,UINT_MAX);
+    log("delete confirmed mode=save slot=%u page=%u task state=%u task kind=%u enum=%u displayed=%u refresh=%u reason=%u delete state=%u",
+        slot,active_page.load(),task_before,read<unsigned>(base+0x78cb770,UINT_MAX),
+        enumerated_page.load(),displayed_page.load(),static_cast<unsigned>(refreshing.load()),
+        read<unsigned>(base+0x9df77c4,UINT_MAX),read<unsigned>(base+0x78b4878,UINT_MAX));
+    if (!begin_delete(false,slot)) return false;
+    const bool accepted=original_delete_request(slot);
+    if (!accepted) finish_delete("not accepted");
+    log("delete request mode=save accepted=%u task state=%u queued slot=%u",static_cast<unsigned>(accepted),
+        read<unsigned>(base+0x78cb7f4,UINT_MAX),read<unsigned>(base+0x78cb7f8,UINT_MAX));
+    return accepted;
+}
+static bool load_delete_request(unsigned slot) {
+    if (!ready.load()) return original_load_delete_request(slot);
+    log("delete confirmed mode=load slot=%u page=%u task state=%u task kind=%u enum=%u displayed=%u refresh=%u reason=%u delete state=%u",
+        slot,active_page.load(),read<unsigned>(base+0x78cb764,UINT_MAX),read<unsigned>(base+0x78cb6e0,UINT_MAX),
+        enumerated_page.load(),displayed_page.load(),static_cast<unsigned>(refreshing.load()),
+        read<unsigned>(base+0x9df77c4,UINT_MAX),read<unsigned>(base+0x78b4878,UINT_MAX));
+    if (!begin_delete(true,slot)) return false;
+    const bool accepted=original_load_delete_request(slot);
+    if (!accepted) finish_delete("not accepted");
+    log("delete request mode=load accepted=%u task state=%u queued slot=%u",static_cast<unsigned>(accepted),
+        read<unsigned>(base+0x78cb764,UINT_MAX),read<unsigned>(base+0x78cb760,UINT_MAX));
+    return accepted;
+}
+static bool delete_task(void* task) {
+    if (!ready.load()) return original_delete_task(task);
+    const auto address=reinterpret_cast<uintptr_t>(task);
+    log("delete task start page=%u task=%p stage=%u provider=%p",active_page.load(),task,
+        read<unsigned>(address,UINT_MAX),reinterpret_cast<void*>(read<uintptr_t>(address+0x88)));
+    const bool result=original_delete_task(task);
+    log("delete task result=%u stage=%u",static_cast<unsigned>(result),read<unsigned>(address,UINT_MAX));
+    if (result) finish_delete("finished");
+    return result;
+}
+
 struct Hook { unsigned rva; const char* bytes; size_t size; void* detour; void** original; const char* name; };
 #define ENTRY(rva, sig, detour, original) {rva, sig, sizeof(sig)-1, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original), #detour}
-static Hook hooks[] = {
-    ENTRY(0x85e840, "\x48\x83\xec\x28\xe8\xa7\x47\x9d\x01\x48\x8d\x0d\x40\xc9\x31\x0a", input_frame, original_input_frame),
-    ENTRY(0x3de2540, "\xe9\x0b\x00\x00\x00\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc", script_dispatch, original_script_dispatch),
-    ENTRY(0x2397330, "\x56\x57\x48\x83\xec\x28\x48\x8d\xb9\x10\x02\x00\x00\x48\x89\xce", clear_menu, original_clear),
-    ENTRY(0x23977e0, "\x56\x57\x53\x48\x83\xec\x20\x48\x89\xd7\x8b\x52\x10\x48\x89\xcb", update_row, original_update_row),
-    ENTRY(0x2397c20, "\x56\x57\x53\x48\x83\xec\x30\x89\xd7\x48\x89\xce\xe8\x0f\x0f\xb3", highlight, original_highlight),
-
+// Installed first, through MinHook, and never removed: see containers().
+static Hook bank_hooks[] = {
     ENTRY(0x55df62c, "\x48\x8b\xc4\x57\x48\x83\xec\x40\x48\xc7\x40\xe8\xfe\xff\xff\xff", containers, original_containers),
     ENTRY(0x55df588, "\x48\x8b\xc4\x41\x56\x48\x83\xec\x40\x48\xc7\x40\xf0\xfe\xff\xff", info, original_info),
     ENTRY(0x55df6c0, "\x48\x8b\xc4\x57\x48\x83\xec\x40\x48\xc7\x40\xe8\xfe\xff\xff\xff", create, original_create),
     ENTRY(0x55df48c, "\x48\x8b\xc4\x57\x48\x83\xec\x40\x48\xc7\x40\xe8\xfe\xff\xff\xff", erase, original_delete),
+};
+// Paging and menu hooks, installed through VISE. The mod is safe without them.
+static Hook hooks[] = {
+    ENTRY(0x28bbf50, "\x56\x48\x83\xec\x20\x8b\x35\x09\xf8\x00\x05\x83\xfe\x05\x75\x17", load_delete_request, original_load_delete_request),
+    ENTRY(0x28bbf10, "\x56\x48\x83\xec\x20\x8b\x35\xd9\xf8\x00\x05\x83\xfe\x0f\x75\x17", delete_request, original_delete_request),
+    ENTRY(0x28d3a10, "\x56\x57\x53\x48\x83\xec\x20\x48\x89\xce\xe8\x61\xd4\xff\xff\x48", delete_task, original_delete_task),
+    ENTRY(0x85e840, "\x48\x83\xec\x28\xe8\xa7\x47\x9d\x01\x48\x8d\x0d\x40\xc9\x31\x0a", input_frame, original_input_frame),
+    ENTRY(0x2397330, "\x56\x57\x48\x83\xec\x28\x48\x8d\xb9\x10\x02\x00\x00\x48\x89\xce", clear_menu, original_clear),
+    ENTRY(0x23977e0, "\x56\x57\x53\x48\x83\xec\x20\x48\x89\xd7\x8b\x52\x10\x48\x89\xcb", update_row, original_update_row),
+    ENTRY(0x2397c20, "\x56\x57\x53\x48\x83\xec\x30\x89\xd7\x48\x89\xce\xe8\x0f\x0f\xb3", highlight, original_highlight),
+
 
     ENTRY(0x2893d60, "\x53\x48\x83\xec\x30\x8b\x05\x55\x0d\x02\x05\x48\x8d\x0d\x96\xd2", step, original_step),
     ENTRY(0x2893d00, "\xc6\x05\xc1\x0d\x02\x05\x00\xc7\x05\xaf\x0d\x02\x05\x00\x00\x00", reset, original_reset),
@@ -601,65 +734,89 @@ static Hook hooks[] = {
     ENTRY(0x2397b90, "\x56\x57\x53\x48\x83\xec\x20\x48\x89\xce\x8b\x5a\x28\x48\x81\xc1", select_slot, original_select),
 };
 
-static bool verified(uintptr_t candidate) {
-    for (auto& hook : hooks) {
+template<size_t N> static bool verified(uintptr_t candidate, const Hook (&list)[N]) {
+    for (const auto& hook : list) {
         char bytes[16]{};
-        SIZE_T n = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(candidate + hook.rva), bytes, hook.size, &n)
-            || n != hook.size || memcmp(bytes, hook.bytes, n) != 0) {
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true)) {
-                log("signature mismatch %s at +%x, read=%zu first=%02x %02x %02x %02x", hook.name, hook.rva, n,
-                    static_cast<unsigned char>(bytes[0]), static_cast<unsigned char>(bytes[1]),
-                    static_cast<unsigned char>(bytes[2]), static_cast<unsigned char>(bytes[3]));
-            }
+        const bool read_ok=copy_game_memory(bytes,candidate+hook.rva,hook.size);
+        if (!read_ok || memcmp(bytes,hook.bytes,hook.size)!=0) {
+            log("signature mismatch %s at +%x, read=%zu first=%02x %02x %02x %02x", hook.name, hook.rva, read_ok ? hook.size : size_t{0},
+                static_cast<unsigned char>(bytes[0]), static_cast<unsigned char>(bytes[1]),
+                static_cast<unsigned char>(bytes[2]), static_cast<unsigned char>(bytes[3]));
             return false;
         }
-    }
-    return verify_direct(candidate);
-}
-static uintptr_t find_image() {
-    HMODULE modules[2048];
-    DWORD needed;
-    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) return 0;
-    for (size_t i = 0; i < needed / sizeof(HMODULE) && i < (sizeof(modules)/sizeof(modules[0])); ++i) {
-        wchar_t name[260]{};
-        if (!K32GetModuleBaseNameW(GetCurrentProcess(), modules[i], name, (sizeof(name)/sizeof(name[0])))) continue;
-        if (wcsstr(name, L"-image-") && verified(reinterpret_cast<uintptr_t>(modules[i])))
-            return reinterpret_cast<uintptr_t>(modules[i]);
-    }
-    return 0;
-}
-static bool install() {
-    auto status = MH_Initialize();
-    if (status != MH_OK) { log("MinHook init failed %d", status); return false; }
-    for (auto& hook : hooks) {
-        void* address = reinterpret_cast<void*>(base + hook.rva);
-        status = MH_CreateHook(address, hook.detour, hook.original);
-        if (status == MH_OK) status = MH_QueueEnableHook(address);
-        if (status != MH_OK) {
-            log("hook %s failed %d", hook.name, status);
-            MH_Uninitialize();
-            return false;
-        }
-    }
-    status = MH_ApplyQueued();
-    if (status != MH_OK) {
-        log("hook activation failed %d", status);
-        MH_Uninitialize();
-        return false;
     }
     return true;
 }
-// Launching the isolated alias profile without the translation hooks would
-// expose physical bank names to the title. Fail closed before the save menu.
-static DWORD fail_closed(const char* reason) {
+// VISE removes a plugin's hooks when the plugin faults, without calling its
+// shutdown. MinHook keeps these four alive for the life of the process. Two of
+// them also straddle the aligned word that VISE's entry hook requires.
+static bool install_bank_hooks() {
+    if (MH_Initialize()!=MH_OK) { log("MinHook initialization failed"); return false; }
+    for (const auto& hook : bank_hooks) {
+        void* address=reinterpret_cast<void*>(base+hook.rva);
+        auto status=MH_CreateHook(address,hook.detour,hook.original);
+        if (status==MH_OK) status=MH_QueueEnableHook(address);
+        if (status!=MH_OK) { log("MinHook %s failed %d",hook.name,status); return false; }
+    }
+    const auto status=MH_ApplyQueued();
+    if (status!=MH_OK) { log("MinHook activation failed %d",status); return false; }
+    log("MinHook containers, info, create and erase installed");
+    return true;
+}
+static bool install(const vise_host_api_v1* host) {
+    for (const auto& hook : hooks) {
+        vise_hook_desc_v1 desc{};
+        desc.size = sizeof(desc);
+        desc.target_rva = hook.rva;
+        desc.detour = hook.detour;
+        desc.original = hook.original;
+        desc.expected = reinterpret_cast<const uint8_t*>(hook.bytes);
+        desc.expected_len = static_cast<uint32_t>(hook.size);
+        vise_handle_t handle{};
+        const auto status = host->register_hook(host->ctx, &desc, &handle);
+        if (status != VISE_OK || !vise_handle_valid(handle)) {
+            log("VISE hook %s failed %d", hook.name, status);
+            return false;
+        }
+        log("VISE hook %s installed", hook.name);
+    }
+    return true;
+}
+// The bank hooks and the notices must be able to outlive the plugin.
+static void pin_module() {
+    HMODULE self=nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN|GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        reinterpret_cast<LPCWSTR>(&install_bank_hooks),&self);
+}
+static char notice[768];
+static DWORD WINAPI show_notice(void* icon) {
+    MessageBoxA(nullptr,notice,"More Save Slots",MB_OK|MB_SETFOREGROUND|static_cast<UINT>(reinterpret_cast<uintptr_t>(icon)));
+    return 0;
+}
+static HANDLE notify(UINT icon,const char* format,const char* reason) {
+    _snprintf_s(notice,sizeof(notice),_TRUNCATE,format,reason);
+    return CreateThread(nullptr,0,show_notice,reinterpret_cast<void*>(static_cast<uintptr_t>(icon)),0,nullptr);
+}
+// Without the bank hooks the title would see the reserved container names, so
+// it must close. It keeps running behind the message: never wait for long.
+static bool fail_closed(const char* reason) {
     log("startup aborted: %s", reason);
     if (file != INVALID_HANDLE_VALUE) FlushFileBuffers(file);
+    HANDLE shown=notify(MB_ICONERROR,"More Save Slots could not initialize safely.\n\n%s\n\n"
+        "The game closes in 8 seconds to protect the existing save pages. See MoreSaveSlots.log.",reason);
+    if (shown) WaitForSingleObject(shown,8000);
     ExitProcess(73);
 }
+// The bank hooks are live and hide the other pages: the game can go on.
+static bool fail_safe(const char* reason) {
+    log("paging disabled for this session, page 1 only: %s", reason);
+    HANDLE shown=notify(MB_ICONWARNING,"More Save Slots could not start its page menu.\n\n%s\n\n"
+        "The game continues with save page 1. The saves on the other pages are kept. See MoreSaveSlots.log.",reason);
+    if (shown) CloseHandle(shown);
+    return false;
+}
 // Safe for the HUD render thread; no game memory or native calls here.
-extern "C" __declspec(dllexport) unsigned SavePagesMenuState() {
+extern "C" unsigned SavePagesMenuState() {
     if (!ready.load() || !menu_visible.load()) return 0;
     return displayed_page.load() | (page_count<<8) | (input_style.load()<<16);
 }
@@ -679,21 +836,19 @@ static GetPadState resolve_xinput() {
 static void select_input_style(unsigned style) {
     if (input_style.exchange(style)!=style) log("prompt device=%s",style==1 ? "keyboard/mouse" : style==2 ? "Xbox" : "PlayStation");
 }
-struct KeyboardMouseActivity {
-    bool previous[256]{};
+struct MouseActivity {
+    bool previous[5]{};
     bool focused_before=false;
     POINT cursor{};
     bool poll(bool focused, bool recent_pad_activity) {
         if (!focused) { focused_before=false; return false; }
         bool pressed=false;
-        // Exclude VK_GAMEPAD_* (0xC3..0xDA) and reserved/undefined keys.
-        // A new physical keyboard or mouse button press switches prompts;
-        // Windows' session-wide last-input timestamp includes gamepad events.
-        for (int key=1; key<=0xFE; ++key) {
-            if (key==VK_CANCEL || (key>=0xC1 && key<=0xDA) || key==0x07 || key==0x0A || key==0x0B) continue;
-            bool down=(GetAsyncKeyState(key)&0x8000)!=0;
-            if (focused_before && down && !previous[key]) pressed=true;
-            previous[key]=down;
+        // Keyboard events come from VISE. Track only actual mouse buttons here.
+        constexpr int keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+        for (size_t i=0; i<sizeof(keys)/sizeof(keys[0]); ++i) {
+            const bool down=(GetAsyncKeyState(keys[i])&0x8000)!=0;
+            if (focused_before && down && !previous[i]) pressed=true;
+            previous[i]=down;
         }
         POINT position{};
         bool moved=false;
@@ -816,49 +971,113 @@ static bool open_profile() {
         if (ok && end!=bytes && (*end=='\n' || *end=='\r' || *end=='\0') && parsed>=1 && parsed<=page_count) initial=static_cast<unsigned>(parsed);
     } else if (GetLastError()!=ERROR_FILE_NOT_FOUND) return false;
     if (!persist_page(initial)) return false;
-    active_page.store(initial); requested_page.store(initial); displayed_page.store(initial);
-    log("More Save Slots 1.0.0: %u pages, active %u",page_count,initial);
+    initial_page_pending=initial;
+    active_page.store(1); requested_page.store(1); displayed_page.store(1);
+    log("More Save Slots VISE API experimental: %u pages, saved page %u pending enumeration",page_count,initial);
     return true;
 }
-static DWORD WINAPI worker(void* module) {
-    try { if (!open_profile()) return fail_closed("could not open More Save Slots profile"); }
-    catch (...) { return fail_closed("could not resolve More Save Slots profile"); }
-    for (int i = 0; i < 100 && !base; ++i) { base = find_image(); if (!base) Sleep(100); }
-    if (!base) return fail_closed("verified title image not found");
-    HMODULE pinned;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(module), &pinned)) return fail_closed("module pin failed");
-    InitializeCriticalSection(&menu_lock);
-    if (!install()) return fail_closed("hook installation failed");
-    ready.store(true);
-    log("all sixteen hooks active, base=%p active page=%u", reinterpret_cast<void*>(base),active_page.load());
+static HANDLE input_stop=nullptr, input_thread=nullptr;
+static std::atomic<unsigned> paging_keys{0};
+
+static bool game_focused() {
+    DWORD pid=0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid==GetCurrentProcessId();
+}
+
+// VISE invokes this on the game window thread. Queue a page request only;
+// the verified native refresh paths retain ownership of game calls.
+void SavePagesKeyEvent(uint32_t key, int32_t down, uint32_t modifiers) {
+    if (!ready.load() || !game_focused()) return;
+    if (key>=0xc3 && key<=0xda) return;
+    const unsigned bit=key=='Q' ? 1u : key=='E' ? 2u : 0u;
+    if (!down) {
+        if (bit) paging_keys.fetch_and(~bit);
+        return;
+    }
+    if (modifiers & VISE_KEY_MOD_REPEAT) return;
+    select_input_style(1);
+    if (!bit) return;
+    const unsigned old=paging_keys.fetch_or(bit);
+    if (!old && menu_visible.load()) request_page(bit==1 ? -1 : 1, bit==1 ? "Q" : "E");
+}
+
+// Keep HID/XInput sampling off the renderer and independent of paused game ticks.
+static DWORD WINAPI poll_controllers(void*) {
     PadPaging pad; pad.get_state=resolve_xinput();
     log("XInput controller paging %s",pad.get_state ? "available" : "unavailable");
-    bool previous_up = false, previous_down = false, menu_was_active=false;
-    KeyboardMouseActivity keyboard_mouse;
-    for (;;) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-        bool focused = pid == GetCurrentProcessId();
-        const bool menu_active=focused && menu_visible.load();
-        pad.poll(focused,menu_active);
+    MouseActivity mouse;
+    do {
+        const bool focused=game_focused();
+        if (!focused) paging_keys.store(0);
+        pad.poll(focused,focused && menu_visible.load());
         const bool recent_pad_activity=pad.last_pad_activity && GetTickCount64()-pad.last_pad_activity<200;
-        if (keyboard_mouse.poll(focused,recent_pad_activity)) select_input_style(1);
-        bool up=menu_active && (GetAsyncKeyState('Q')&0x8000);
-        bool down=menu_active && (GetAsyncKeyState('E')&0x8000);
-        if (menu_was_active && up && !previous_up && !down) {select_input_style(1);request_page(-1,"Q");}
-        if (menu_was_active && down && !previous_down && !up) {select_input_style(1);request_page(1,"E");}
-        previous_up=up; previous_down=down; menu_was_active=menu_active;
-        Sleep(20);
-    }
-}
-BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(module);
-        HANDLE thread = CreateThread(nullptr, 0, worker, module, 0, nullptr);
-        if (thread) CloseHandle(thread);
-    }
-    return TRUE;
+        if (mouse.poll(focused,recent_pad_activity)) select_input_style(1);
+    } while (WaitForSingleObject(input_stop,20)==WAIT_TIMEOUT);
+    return 0;
 }
 
+// Another copy in this process would fight over the same functions. 1.0.0 even
+// closes the game when it finds them already hooked.
+bool SavePagesConflict() {
+    const char* reason=nullptr;
+    if (GetModuleHandleW(L"MoreSaveSlots.dll")) reason="Version 1.0.0 is also installed. Delete mods\\MoreSaveSlots.dll and plugins\\MoreSaveSlotsUI.asi.";
+    else {
+        wchar_t name[64];
+        _snwprintf_s(name,64,_TRUNCATE,L"Local\\MoreSaveSlots-%lu",GetCurrentProcessId());
+        // Held on purpose until the process ends, like the bank hooks.
+        const HANDLE only=CreateMutexW(nullptr,FALSE,name);
+        if (only && GetLastError()==ERROR_ALREADY_EXISTS) { CloseHandle(only); reason="It is already loaded. Keep a single MoreSaveSlots.asi and restart the game."; }
+    }
+    if (!reason) return false;
+    pin_module();
+    HANDLE shown=notify(MB_ICONWARNING,"This copy of More Save Slots was not loaded.\n\n%s",reason);
+    if (shown) CloseHandle(shown);
+    return true;
+}
 
+// True: full mod. False: page 1 only. Closes the game if neither is safe.
+bool SavePagesStart(const vise_host_api_v1* host) {
+    pin_module();
+    InitializeCriticalSection(&menu_lock);
+    bool profile=false;
+    try { profile=open_profile(); } catch (...) {}
+
+    vise_target_image_info_v1 target{};
+    target.size=sizeof(target);
+    if (host->target_image(host->ctx,&target)!=VISE_OK || !target.base_address)
+        return fail_closed("VISE did not report the game image");
+    base=static_cast<uintptr_t>(target.base_address);
+    if (!verified(base,bank_hooks)) return fail_closed("This game version is not supported");
+    if (!install_bank_hooks()) return fail_closed("The save functions could not be hooked");
+
+    if (!profile) return fail_safe("The data folder could not be read or written.");
+    if (!target.build.data || std::string_view(target.build.data,target.build.len)!="1.0.2.1" ||
+        !verified(base,hooks) || !verify_direct(base)) return fail_safe("This game version is not supported.");
+    if (!install(host)) return fail_safe("VISE refused a hook.");
+    input_stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    input_thread=input_stop ? CreateThread(nullptr,0,poll_controllers,nullptr,0,nullptr) : nullptr;
+    if (!input_thread) return fail_safe("Controller input could not be started.");
+
+    AcquireSRWLockExclusive(&page_lock);
+    // The title may have listed its saves before the bank hooks existed.
+    if (phase()!=0 && initial_page_pending!=0) {
+        initial_page_pending=0;
+        log("title already enumerated its saves; staying on page 1");
+    }
+    ready.store(true);
+    ReleaseSRWLockExclusive(&page_lock);
+    log("all eighteen hooks active (14 VISE + 4 MinHook), base=%p active page=%u",reinterpret_cast<void*>(base),active_page.load());
+    return true;
+}
+
+void SavePagesStop() {
+    // VISE has already removed its hooks. Paging ends here, but the bank hooks
+    // stay: the title can still act on the list of the active page.
+    ready.store(false);
+    menu_visible.store(false);
+    if (input_stop) SetEvent(input_stop);
+    if (input_thread) { WaitForSingleObject(input_thread,INFINITE); CloseHandle(input_thread); input_thread=nullptr; }
+    if (input_stop) { CloseHandle(input_stop); input_stop=nullptr; }
+    log("plugin stopped; save names stay on page %u until the game closes",active_page.load());
+}

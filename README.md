@@ -1,6 +1,6 @@
-# More Save Slots — 1.0.0
+# More Save Slots — 1.1.1
 
-Windows x64 · Title build 1.0.2.1 · VISE ABI 1.4 or newer required
+Windows x64 · Title build 1.0.2.1 · VISE ABI 1.6 or newer with hook support
 
 ![More Save Slots – 120 manual save slots across 8 pages](media/More-Save-Slots.gif)
 
@@ -20,16 +20,19 @@ Adds eight pages of 15 manual save slots to the game's existing save and load me
 - No installer, scripts or administrator privileges required.
 - Open-source under the MIT license.
 
-Tested with Vodka versions 0.7.7 through 0.9.0. May also work with other VISE-compatible projects, although compatibility has not yet been verified.
+Version 1.0.0 was tested with Vodka 0.7.7 through 0.9.0. Version 1.1.1 was tested with Vodka 0.9.0 (VISE 0.9.1 and 0.9.8) and Larp More Better 0.8.1 (VISE 0.9.8). Other VISE-compatible projects may also work.
 
 ### Manual installation
 
 1. Close the game and make a backup of your saves. Make sure the compatible VISE mod framework is installed.
-2. Open the directory containing your Vodka core executable.
-3. Extract the two folders from this archive into that directory, so the files are at `mods/MoreSaveSlots.dll` and `plugins/MoreSaveSlotsUI.asi`. If the folders already exist, merge them.
-4. Start the game normally. All existing manual saves are available on page 1. No conversion or migration is required.
+2. Open the directory containing your Vodka or Larp More Better executable.
+3. If upgrading from 1.0.0, remove `mods/MoreSaveSlots.dll` and `plugins/MoreSaveSlotsUI.asi` before installing 1.1.1. The old DLL is no longer used and can cause conflicts with the new single-file version.
+4. Extract the `plugins` folder from the archive into that directory, so the file is at `plugins/MoreSaveSlots.asi`.
+5. Start the game normally. Existing saves stay on their original pages. No conversion or migration is required.
 
-The DLL handles save slots; the ASI provides the interface and update callback through VISE. No installer, Python, PowerShell or administrator privileges are required. VISE is the only external mod dependency.
+The single ASI handles save slots and the interface through VISE. Future updates can simply replace `plugins/MoreSaveSlots.asi`. No installer, Python, PowerShell or administrator privileges are required. VISE is the only external mod dependency.
+
+For Larp More Better, install the full VISE runtime beside the executable, including `xinput1_4.dll`, `vise_core.dll` and `profiles/`.
 
 ### Settings and saves
 
@@ -41,11 +44,11 @@ The mod detects the language configured by Vodka (`LARP_GAME_LANGUAGE`) or the W
 
 ### Overlay positioning
 
-VISE 0.9.1 includes the fix for positioning the page indicator in stretched and ultrawide windows ([VISE PR #363](https://github.com/letilav0/VISE/pull/363)). Update to the official VISE 0.9.1 or later to benefit from the fix. Older VISE versions may position the indicator above the bottom edge in stretched windows; save paging, saving and loading remain functional. The existing More Save Slots 1.0.0 binaries work with the official API.
+VISE 0.9.1 includes the fix for positioning the page indicator in stretched and ultrawide windows ([VISE PR #363](https://github.com/letilav0/VISE/pull/363)). Use VISE 0.9.1 or later with hook support.
 
 ### Removal
 
-Close the game. Archive the extra `SPG<page>SARC...` containers outside the saves directory before removing the two mod files. The first page and autosave retain their normal names and remain available without the mod. Keep the archived containers for reinstallation.
+Close the game. Archive the extra `SPG<page>SARC...` containers outside the saves directory before removing `plugins/MoreSaveSlots.asi`. The first page and autosave retain their normal names and remain available without the mod. Keep the archived containers for reinstallation.
 
 ## Português
 
@@ -63,16 +66,19 @@ Adiciona oito páginas de 15 slots manuais nos menus originais de Salvar e Carre
 - Dispensa instalador, scripts ou privilégios de administrador.
 - Código aberto sob a licença MIT.
 
-Testado nas versões do Vodka de 0.7.7 a 0.9.0. Também pode funcionar em outros projetos compatíveis com o VISE, cuja compatibilidade ainda não foi verificada.
+A versão 1.0.0 foi testada no Vodka 0.7.7 a 0.9.0. A versão 1.1.1 foi testada no Vodka 0.9.0 (VISE 0.9.1 e 0.9.8) e no Larp More Better 0.8.1 (VISE 0.9.8). Outros projetos compatíveis com o VISE também podem funcionar.
 
 ### Instalação manual
 
 1. Feche o jogo e faça uma cópia de segurança dos saves. Tenha o VISE compatível instalado.
-2. Abra a pasta onde fica o executável do núcleo Vodka.
-3. Extraia as duas pastas do pacote nesse local, mantendo `mods/MoreSaveSlots.dll` e `plugins/MoreSaveSlotsUI.asi`. Se as pastas já existirem, mescle-as.
-4. Abra o jogo normalmente. Os saves existentes já estarão na página 1, sem conversão ou migração.
+2. Abra a pasta onde fica o executável do Vodka ou Larp More Better.
+3. Se estiver atualizando da versão 1.0.0, remova `mods/MoreSaveSlots.dll` e `plugins/MoreSaveSlotsUI.asi` antes de instalar a 1.1.1. A DLL antiga deixou de ser usada e pode causar conflitos com a nova versão de arquivo único.
+4. Extraia a pasta `plugins` do pacote nesse local, mantendo o arquivo `plugins/MoreSaveSlots.asi`.
+5. Abra o jogo normalmente. Os saves existentes continuam nas páginas originais, sem conversão ou migração.
 
-O pacote não exige instalador, Python, PowerShell nem privilégios de administrador. O VISE é a única dependência externa de mod.
+Nas próximas atualizações, basta substituir `plugins/MoreSaveSlots.asi`. O pacote não exige instalador, Python, PowerShell nem privilégios de administrador. O VISE é a única dependência externa de mod.
+
+No Larp More Better, instale o runtime completo do VISE junto ao executável, incluindo `xinput1_4.dll`, `vise_core.dll` e `profiles/`.
 
 ### Configuração e arquivos
 
@@ -84,13 +90,13 @@ O mod detecta o idioma configurado no Vodka ou o idioma do usuário do Windows n
 
 ### Posicionamento do indicador
 
-O VISE 0.9.1 inclui a correção do posicionamento do indicador de páginas em janelas esticadas e ultrawide ([PR #363 do VISE](https://github.com/letilav0/VISE/pull/363)). Atualize para o VISE oficial 0.9.1 ou posterior para obter a correção. Em versões anteriores, o indicador pode ficar acima do rodapé em janelas esticadas; a paginação, o salvamento e o carregamento continuam funcionando. Os binários existentes do More Save Slots 1.0.0 usam a API oficial.
+O VISE 0.9.1 inclui a correção do posicionamento do indicador de páginas em janelas esticadas e ultrawide ([PR #363 do VISE](https://github.com/letilav0/VISE/pull/363)). Use VISE 0.9.1 ou posterior com suporte a hooks.
 
-Para remover, feche o jogo e arquive os containers adicionais `SPG<page>SARC...` fora da pasta de saves antes de retirar os dois binários. Seus saves da página 1 e o autosave continuarão acessíveis normalmente.
+Para remover, feche o jogo e arquive os containers adicionais `SPG<page>SARC...` fora da pasta de saves antes de retirar `plugins/MoreSaveSlots.asi`. Seus saves da página 1 e o autosave continuarão acessíveis normalmente.
 
 ## Build from source
 
-From an x64 Visual Studio Developer Command Prompt with the Windows SDK installed, run `Build.cmd`. The mod and the bundled MinHook and VISE headers build locally without Python or a package manager. The output is placed in `dist/mods/` and `dist/plugins/`.
+From an x64 Visual Studio Developer Command Prompt with the Windows SDK installed, run `Build.cmd`. The mod and the bundled MinHook and VISE headers build locally without Python or a package manager. The output is placed in `dist/plugins/`. Run `tests/Run.cmd` after building to run the save-routing tests.
 
 The original mod code is MIT-licensed; third-party notices follow. Patches and issues are welcome.
 
