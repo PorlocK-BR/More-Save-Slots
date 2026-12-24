@@ -7,7 +7,7 @@ pushd build\tests
 cl /nologo /O2 /MT /EHsc /std:c++20 /utf-8 /I"..\..\third_party\vise" /I"..\..\third_party\minhook\include" ..\..\tests\BankTests.cpp ..\minhook.lib /Fe:BankTests.exe /link user32.lib || (popd & exit /b 1)
 set "LARP_DATA_DIR=%CD%\data"
 set FAILED=0
-for %%m in (delete stop quarantine late badmenu refused conflict) do (.\BankTests.exe %%m || set FAILED=1)
+for %%m in (delete esc escorder stop quarantine late badmenu refused conflict) do (.\BankTests.exe %%m || set FAILED=1)
 .\BankTests.exe badbank
 if not errorlevel 73 set FAILED=1
 popd

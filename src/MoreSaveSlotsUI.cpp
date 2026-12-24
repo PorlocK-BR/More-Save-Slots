@@ -175,7 +175,7 @@ static void VISE_CALL on_hud(void*,const vise_draw_api_v1* draw) {
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info) {
     if(!host || !info || host->abi_major!=1 || host->abi_minor<6 ||
        host->size<offsetof(vise_host_api_v1,unregister_hook)+sizeof(host->unregister_hook)) return VISE_ERR_ABI_MISMATCH;
-    *info={sizeof(*info),1,6,view("More Save Slots"),view("1.1.1-experimental"),view("More Save Slots")};
+    *info={sizeof(*info),1,6,view("More Save Slots"),view("1.1.2"),view("More Save Slots")};
     if(!host->register_hud || !host->unregister_hud || !host->register_tick || !host->unregister_tick ||
        !host->register_key || !host->unregister_key || !host->target_image || !host->query_capability ||
        !host->register_hook || !host->unregister_hook || !host->log) return VISE_ERR_INVALID_ARG;

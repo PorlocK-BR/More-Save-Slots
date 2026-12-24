@@ -1,2 +1,3 @@
 6dffe03f1eb2552523776dceae978c8dfe38ccedc1e7f04f4df7479c6c20ee29  MoreSaveSlots-v1.0.0-Windows.zip
 b30655b05a63b71dd9badf79b5106abdd45b36be523288c85e5b1f1695677fbd  MoreSaveSlots-v1.1.1-Windows.zip
+66600cf04b61ab5391bc6fed736df6962dd0a66f2fb6d6d50a98e0e231fc99b4  MoreSaveSlots-v1.1.2-Windows.zip

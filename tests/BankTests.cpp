@@ -64,6 +64,26 @@ static bool try_page(unsigned next) { // what the menu reset path does
     const bool moved=active_page.load()==next; if (moved) { list_now(); refreshing.store(false); } return moved;
 }
 
+// A fake HUD screen manager holding one unrelated entry and the PauseMenu.
+static unsigned char pause_component[0x40];
+static void show_pause(bool open) { pause_component[0x3a]=open?2:1; }
+static void build_pause() {
+    static unsigned char manager[0x30], entries[0x20];
+    auto put=[](unsigned char* p,auto v){ memcpy(p,&v,sizeof v); };
+    put(entries,0x11111111u); put(entries+0x10,0x01c46ad2u); put(entries+0x18,reinterpret_cast<uintptr_t>(pause_component));
+    put(manager+0x20,reinterpret_cast<uintptr_t>(entries)); put(manager+0x28,uint16_t{2});
+    poke<uintptr_t>(0x999abd8,reinterpret_cast<uintptr_t>(manager));
+}
+static void show_list() { static int menu; open_menu=&menu; ++menu_epoch; displayed_page.store(active_page.load()); menu_visible.store(true); }
+
+// The title's list object, and a clear that reports a highlight like Esc does.
+alignas(8) static unsigned char list_menu[0x300];
+static bool highlight_in_clear=false;
+static void title_clear(void* m) { if (highlight_in_clear) highlight(m,0); }
+static void title_highlight(void*,unsigned) {}
+static void title_menu(void*) {}
+static void title_select(void*,void*) {}
+
 int main(int argc,char** argv) {
     const std::string mode=argc>1?argv[1]:""; wchar_t dir[MAX_PATH]; GetEnvironmentVariableW(L"LARP_DATA_DIR",dir,MAX_PATH);
     setvbuf(stdout,nullptr,_IONBF,0); printf("[%s]\n",mode.c_str());
@@ -103,6 +123,37 @@ int main(int argc,char** argv) {
         CHECK((list_now()==std::set<std::string>{"SARC0003","SARC0007","SARC0015"}));
         CHECK(make("SARC0003")=="SPG3SARC0003"); CHECK(query("SARC0003")=="SPG3SARC0003"); CHECK(kill("SARC0003")=="SPG3SARC0003");
         CHECK(disk.count("SARC0003")==1); return failures;
+    }
+    if (mode=="escorder") {
+        original_clear=title_clear; original_highlight=title_highlight; original_populate=title_menu; original_select=title_select;
+        unsigned char event[0x30]{}; void* m=list_menu;
+        populate(m); CHECK(menu_visible.load());
+        clear_menu(m); CHECK(!menu_visible.load());                       // Backspace
+        populate(m); clear_menu(m); highlight(m,0); CHECK(!menu_visible.load()); // Esc: highlight after the clear
+        highlight_in_clear=true; populate(m); clear_menu(m); CHECK(!menu_visible.load()); // Esc: highlight inside it
+        highlight_in_clear=false; populate(m); CHECK(menu_visible.load());  // page opened again
+        select_slot(m,event); CHECK(!menu_visible.load());
+        highlight(m,0); CHECK(menu_visible.load());                       // confirmation canceled
+        list_menu[0x208]=1; populate(m); select_slot(m,event); highlight(m,0); // Load: highlight as the dialog opens
+        CHECK(!menu_visible.load()); const unsigned page=active_page.load();
+        SavePagesKeyEvent('E',1,0); SavePagesDirectTick(); CHECK(active_page.load()==page);
+        Sleep(350); highlight(m,0); CHECK(menu_visible.load());           // Load confirmation canceled
+        return failures;
+    }
+    if (mode=="esc") {
+        // The real 20 ms polling thread is running here.
+        show_list(); Sleep(300); CHECK(menu_visible.load());                     // state unreadable: unchanged
+        build_pause(); show_pause(false); Sleep(300); CHECK(menu_visible.load()); // list outside the pause menu
+        show_pause(true); Sleep(300); CHECK(SavePagesMenuState()!=0);
+        show_pause(false); Sleep(50); show_pause(true); Sleep(200); CHECK(menu_visible.load()); // brief flicker
+        requested_page.store(4); refreshing.store(true); show_pause(false); Sleep(300);
+        CHECK(menu_visible.load());                                               // waits for a running refresh
+        refreshing.store(false); Sleep(200);
+        CHECK(SavePagesMenuState()==0); CHECK(open_menu==nullptr); CHECK(requested_page.load()==active_page.load());
+        show_list(); Sleep(200); CHECK(menu_visible.load()); show_pause(true); Sleep(200); CHECK(menu_visible.load()); // opened again
+        EnterCriticalSection(&menu_lock); show_pause(false); Sleep(300); CHECK(menu_visible.load()); // title holds the list
+        LeaveCriticalSection(&menu_lock); Sleep(200); CHECK(!menu_visible.load());
+        return failures;
     }
     // delete
     CHECK(try_page(4)); selected_page=4;

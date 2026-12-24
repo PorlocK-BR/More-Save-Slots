@@ -1,4 +1,4 @@
-# More Save Slots — 1.1.1
+# More Save Slots — 1.1.2
 
 Windows x64 · Title build 1.0.2.1 · VISE ABI 1.6 or newer with hook support
 
@@ -20,13 +20,13 @@ Adds eight pages of 15 manual save slots to the game's existing save and load me
 - No installer, scripts or administrator privileges required.
 - Open-source under the MIT license.
 
-Version 1.0.0 was tested with Vodka 0.7.7 through 0.9.0. Version 1.1.1 was tested with Vodka 0.9.0 (VISE 0.9.1 and 0.9.8) and Larp More Better 0.8.1 (VISE 0.9.8). Other VISE-compatible projects may also work.
+Version 1.0.0 was tested with Vodka 0.7.7 through 0.9.0. Version 1.1.1 was tested with Vodka 0.9.0 (VISE 0.9.1 and 0.9.8) and Larp More Better 0.8.1 (VISE 0.9.8). Version 1.1.2 was tested with Vodka 0.9.2 (VISE 0.9.8). Other VISE-compatible projects may also work.
 
 ### Manual installation
 
 1. Close the game and make a backup of your saves. Make sure the compatible VISE mod framework is installed.
 2. Open the directory containing your Vodka or Larp More Better executable.
-3. If upgrading from 1.0.0, remove `mods/MoreSaveSlots.dll` and `plugins/MoreSaveSlotsUI.asi` before installing 1.1.1. The old DLL is no longer used and can cause conflicts with the new single-file version.
+3. If upgrading from 1.0.0, remove `mods/MoreSaveSlots.dll` and `plugins/MoreSaveSlotsUI.asi` before installing 1.1.2. The old DLL is no longer used and can cause conflicts with the new single-file version.
 4. Extract the `plugins` folder from the archive into that directory, so the file is at `plugins/MoreSaveSlots.asi`.
 5. Start the game normally. Existing saves stay on their original pages. No conversion or migration is required.
 
@@ -66,13 +66,13 @@ Adiciona oito páginas de 15 slots manuais nos menus originais de Salvar e Carre
 - Dispensa instalador, scripts ou privilégios de administrador.
 - Código aberto sob a licença MIT.
 
-A versão 1.0.0 foi testada no Vodka 0.7.7 a 0.9.0. A versão 1.1.1 foi testada no Vodka 0.9.0 (VISE 0.9.1 e 0.9.8) e no Larp More Better 0.8.1 (VISE 0.9.8). Outros projetos compatíveis com o VISE também podem funcionar.
+A versão 1.0.0 foi testada no Vodka 0.7.7 a 0.9.0. A versão 1.1.1 foi testada no Vodka 0.9.0 (VISE 0.9.1 e 0.9.8) e no Larp More Better 0.8.1 (VISE 0.9.8). A versão 1.1.2 foi testada no Vodka 0.9.2 (VISE 0.9.8). Outros projetos compatíveis com o VISE também podem funcionar.
 
 ### Instalação manual
 
 1. Feche o jogo e faça uma cópia de segurança dos saves. Tenha o VISE compatível instalado.
 2. Abra a pasta onde fica o executável do Vodka ou Larp More Better.
-3. Se estiver atualizando da versão 1.0.0, remova `mods/MoreSaveSlots.dll` e `plugins/MoreSaveSlotsUI.asi` antes de instalar a 1.1.1. A DLL antiga deixou de ser usada e pode causar conflitos com a nova versão de arquivo único.
+3. Se estiver atualizando da versão 1.0.0, remova `mods/MoreSaveSlots.dll` e `plugins/MoreSaveSlotsUI.asi` antes de instalar a 1.1.2. A DLL antiga deixou de ser usada e pode causar conflitos com a nova versão de arquivo único.
 4. Extraia a pasta `plugins` do pacote nesse local, mantendo o arquivo `plugins/MoreSaveSlots.asi`.
 5. Abra o jogo normalmente. Os saves existentes continuam nas páginas originais, sem conversão ou migração.
 

@@ -44,6 +44,10 @@ static std::atomic<unsigned> displayed_page{1};
 static std::atomic<unsigned> reset_epoch{0};
 static std::atomic<ULONGLONG> selection_after{0};
 static void* open_menu=nullptr;
+// List the title has emptied and not filled again. Protected by menu_lock.
+static void* cleared_menu=nullptr;
+// When a row was picked in the Load list, or 0. Protected by menu_lock.
+static ULONGLONG load_picked_at=0;
 static uintptr_t open_vtable=0;
 static uintptr_t list_vtable=0;
 static unsigned menu_epoch=0;
@@ -342,6 +346,7 @@ static void populate(void* menu) {
     if (!ready.load()) { original_populate(menu); return; }
     EnterCriticalSection(&menu_lock);
     __try {
+        if (cleared_menu==menu) cleared_menu=nullptr;
         log("populate enter menu=%p mode=%u state=%u operation=%u", menu, mode(menu), phase(), operation());
         ++native_ui_depth;
         __try { original_populate(menu); }
@@ -410,6 +415,7 @@ static void select_slot(void* menu, void* event) {
     ReleaseSRWLockExclusive(&page_lock);
     EnterCriticalSection(&menu_lock);
     if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); }
+    load_picked_at=mode(menu)==1 ? GetTickCount64() : 0;
     LeaveCriticalSection(&menu_lock);
     original_select(menu, event);
     state("select returned");
@@ -421,6 +427,8 @@ static void clear_menu(void* menu) {
     EnterCriticalSection(&menu_lock);
     __try {
         if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); log("native menu closed or cleared %p",menu); }
+        // Set before the native call, which can report a row as highlighted.
+        cleared_menu=menu;
         ++native_ui_depth;
         __try { original_clear(menu); }
         __finally { --native_ui_depth; }
@@ -451,13 +459,21 @@ static void highlight(void* menu, unsigned row) {
         __try { original_highlight(menu,row); }
         __finally { --native_ui_depth; }
         // The title can keep this menu object after a canceled confirmation dialog.
-        if (phase()==7 && operation()==0 && mode(menu)<=1 && open_menu!=menu && !refreshing.load() && enumerated_page.load()==active_page.load()) {
+        // Esc/Menu also highlights a row, but of a list it has just emptied while
+        // closing the pause menu: showing the controls then left them on screen.
+        // Picking a row in the Load list highlights it at once, while its
+        // confirmation opens. Unlike Save, no operation is pending then, so page
+        // keys would work behind the dialog and another page's save could load.
+        const bool confirming=load_picked_at!=0 && GetTickCount64()<load_picked_at+300;
+        if (confirming && cleared_menu!=menu) log("row highlight ignored: Load confirmation opening");
+        if (!confirming && cleared_menu!=menu && phase()==7 && operation()==0 && mode(menu)<=1 && open_menu!=menu && !refreshing.load() && enumerated_page.load()==active_page.load()) {
             open_menu=menu;
             open_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu));
             list_vtable=read<uintptr_t>(reinterpret_cast<uintptr_t>(menu)+0xd8);
             ++menu_epoch;
             displayed_page.store(active_page.load());
             menu_visible.store(true);
+            log("page controls shown again by row highlight mode=%u",mode(menu));
         }
     } __finally {
         LeaveCriticalSection(&menu_lock);
@@ -973,7 +989,7 @@ static bool open_profile() {
     if (!persist_page(initial)) return false;
     initial_page_pending=initial;
     active_page.store(1); requested_page.store(1); displayed_page.store(1);
-    log("More Save Slots VISE API experimental: %u pages, saved page %u pending enumeration",page_count,initial);
+    log("More Save Slots 1.1.2: %u pages, saved page %u pending enumeration",page_count,initial);
     return true;
 }
 static HANDLE input_stop=nullptr, input_thread=nullptr;
@@ -1002,12 +1018,65 @@ void SavePagesKeyEvent(uint32_t key, int32_t down, uint32_t modifiers) {
     if (!old && menu_visible.load()) request_page(bit==1 ? -1 : 1, bit==1 ? "Q" : "E");
 }
 
+// Visibility of the title's pause menu, read the way VISE 0.9.1-0.9.9 reads it
+// (game_ui.cpp, pause_visibility_thunk): the HUD screen manager's PauseMenu entry.
+enum class Pause { unknown, closed, open };
+static Pause pause_menu() {
+    const auto manager=read<uintptr_t>(base+0x999abd8);
+    if (!manager) return Pause::unknown;
+    const auto entries=read<uintptr_t>(manager+0x20);
+    const auto count=read<uint16_t>(manager+0x28);
+    if (!entries || count>512) return Pause::unknown;
+    for (unsigned i=0;i<count;++i) {
+        const auto entry=entries+i*uintptr_t{0x10};
+        if (read<unsigned>(entry)!=0x01c46ad2u) continue;
+        const auto component=read<uintptr_t>(entry+8);
+        if (!component) return Pause::unknown;
+        const auto flags=read<unsigned>(component+0x34);
+        const bool shown=read<unsigned char>(component+0x3a)==2 && read<uint16_t>(component+0x38,1)==0
+            && ((flags&2u)!=0 || (flags&1u)==0);
+        return shown ? Pause::open : Pause::closed;
+    }
+    return Pause::unknown;
+}
+// Second line of defense: whatever the list hooks reported, the controls must
+// not outlive the pause menu. Only an open -> closed change counts: a list shown
+// outside the pause menu, or a failed read, leaves the list hooks in charge.
+struct PauseWatch {
+    bool seen_open=false;
+    unsigned closed_samples=0;
+    void poll() {
+        if (!menu_visible.load()) { seen_open=false; closed_samples=0; return; }
+        const Pause now=pause_menu();
+        if (now==Pause::open) {
+            if (!seen_open) log("pause menu confirmed open around the save list");
+            seen_open=true; closed_samples=0; return;
+        }
+        if (now!=Pause::closed || !seen_open || ++closed_samples<5) return;
+        // Never wait for the title here; try again on the next sample.
+        if (!TryEnterCriticalSection(&menu_lock)) return;
+        // Changing the epoch during a refresh would make it fail.
+        if (!refreshing.load() || direct_disabled.load()) {
+            open_menu=nullptr;
+            ++menu_epoch;
+            menu_visible.store(false);
+            AcquireSRWLockExclusive(&page_lock);
+            requested_page.store(active_page.load());
+            ReleaseSRWLockExclusive(&page_lock);
+            log("pause menu closed; page controls hidden");
+        }
+        LeaveCriticalSection(&menu_lock);
+    }
+};
+
 // Keep HID/XInput sampling off the renderer and independent of paused game ticks.
 static DWORD WINAPI poll_controllers(void*) {
     PadPaging pad; pad.get_state=resolve_xinput();
     log("XInput controller paging %s",pad.get_state ? "available" : "unavailable");
     MouseActivity mouse;
+    PauseWatch pause;
     do {
+        pause.poll();
         const bool focused=game_focused();
         if (!focused) paging_keys.store(0);
         pad.poll(focused,focused && menu_visible.load());
