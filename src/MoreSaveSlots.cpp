@@ -43,6 +43,7 @@ static std::atomic<unsigned> input_style{1};
 static std::atomic<unsigned> displayed_page{1};
 static std::atomic<unsigned> reset_epoch{0};
 static std::atomic<ULONGLONG> selection_after{0};
+static std::atomic<bool> bank_open{false}; // the four XGameSave hooks are live
 static void* open_menu=nullptr;
 // List the title has emptied and not filled again. Protected by menu_lock.
 static void* cleared_menu=nullptr;
@@ -144,10 +145,13 @@ static const char* mapped(const char* name, unsigned page, char (&physical)[16])
     _snprintf_s(physical,sizeof(physical),_TRUNCATE,"SPG%u%s",page,name);
     return physical;
 }
-struct Enumeration { void* context; Callback callback; unsigned page; };
+struct Enumeration { void* context; Callback callback; unsigned page; uint64_t bytes=0; unsigned count=0; };
+// Vodka allows this much for all containers together, the hidden pages included.
+static constexpr uint64_t save_quota=256ull<<20;
 static bool filter(const ContainerInfo* info, void* user) {
     auto& session = *static_cast<Enumeration*>(user);
     if (!info || !info->name) return session.callback(info, session.context);
+    session.bytes+=info->size; ++session.count;
     const char* name = info->name;
     if (strncmp(name,"SPG",3)==0) {
         const char* slot=name+3;
@@ -194,6 +198,8 @@ static int32_t containers(void* provider, void* context, Callback cb) {
     log("enumerating bank page=%u",session.page);
     auto result=original_containers(provider,&session,filter);
     if (result>=0) enumerated_page.store(session.page);
+    log("%s: %u saves on all pages use %llu of %llu MiB",session.bytes>=save_quota/10*9 ? "WARNING, save space almost full" : "save space",
+        session.count,static_cast<unsigned long long>(session.bytes>>20),static_cast<unsigned long long>(save_quota>>20));
     return result;
 }
 static int32_t info(void* provider, const char* name, void* context, Callback cb) {
@@ -203,7 +209,32 @@ static int32_t info(void* provider, const char* name, void* context, Callback cb
     Enumeration session{context,cb,page};
     return original_info(provider,actual,&session,filter);
 }
+// VISE may open the loaded save again later, for a script that asks for its
+// record late. It knows the name but not the page, so refuse when the page on
+// screen may not be the one the save was loaded from. The script then waits
+// for the next load instead of taking another story's record.
+static std::atomic<bool> page_moved{false};      // another page than at startup was active
+static std::atomic<unsigned> load_page{0};       // page of the last row picked in Load and not canceled
+static unsigned load_page_before=0;              // protected by menu_lock
+static bool opened_for_script() {
+    void* frames[24]{};
+    const unsigned count=RtlCaptureStackBackTrace(1,24,frames,nullptr);
+    const HMODULE vise=GetModuleHandleW(L"vise_core.dll");
+    for (unsigned i=0; vise && i<count; ++i) {
+        HMODULE owner=nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                static_cast<const wchar_t*>(frames[i]),&owner)) return false; // the title is mapped, not loaded
+        if (owner==vise) continue;
+        return owner==GetModuleHandleW(L"vise-luau.asi");
+    }
+    return false;
+}
 static int32_t create(void* provider, const char* name, void** out) {
+    if (page_moved.load() && manual(name) && load_page.load()!=active_page.load() && opened_for_script()) {
+        log("late record read of %s refused: loaded from page=%u, active page=%u",name,load_page.load(),active_page.load());
+        if (out) *out=nullptr;
+        return static_cast<int32_t>(0x80004005);
+    }
     char physical[16]; const char* actual=mapped(name,active_page.load(),physical);
     if (actual!=name) log("create %s -> %s",name,actual);
     return original_create(provider,actual,out);
@@ -275,6 +306,7 @@ static void apply_page_on_reset(uintptr_t caller) {
             enumerated_page.store(0);
             refreshing.store(true);
             active_page.store(next);
+            page_moved.store(true);
             log("page committed %u -> %u, native refresh starting",old,next);
         } else {
             requested_page.store(old);
@@ -335,7 +367,10 @@ static unsigned op() {
         log("operation %u -> %u result=%u state=%u", before, after, static_cast<unsigned>(result), phase());
     return result;
 }
+static void take_bank(bool last);
 static bool enumerate() {
+    // No list may reach the title before the other pages are hidden.
+    if (!bank_open.load()) take_bank(true);
     if (!ready.load()) { return original_enum(); }
     state("container query enter");
     bool result = original_enum();
@@ -416,6 +451,7 @@ static void select_slot(void* menu, void* event) {
     EnterCriticalSection(&menu_lock);
     if (open_menu==menu) { open_menu=nullptr; ++menu_epoch; menu_visible.store(false); }
     load_picked_at=mode(menu)==1 ? GetTickCount64() : 0;
+    if (load_picked_at) { load_page_before=load_page.load(); if (action==0) load_page.store(current); }
     LeaveCriticalSection(&menu_lock);
     original_select(menu, event);
     state("select returned");
@@ -473,6 +509,7 @@ static void highlight(void* menu, unsigned row) {
             ++menu_epoch;
             displayed_page.store(active_page.load());
             menu_visible.store(true);
+            if (mode(menu)==1) load_page.store(load_page_before); // the Load confirmation was canceled
             log("page controls shown again by row highlight mode=%u",mode(menu));
         }
     } __finally {
@@ -626,7 +663,7 @@ extern "C" void SavePagesDirectTick() {
         log("direct page persist failed"); return;
     }
     initial_page_pending=0;
-    enumerated_page.store(0); refreshing.store(true); active_page.store(next);
+    enumerated_page.store(0); refreshing.store(true); active_page.store(next); page_moved.store(true);
     ReleaseSRWLockExclusive(&page_lock);
     LeaveCriticalSection(&menu_lock);
     log("direct page committed %u -> %u mode=%u old rows=%u",old,next,menu_mode,oldcount);
@@ -766,16 +803,155 @@ template<size_t N> static bool verified(uintptr_t candidate, const Hook (&list)[
 // VISE removes a plugin's hooks when the plugin faults, without calling its
 // shutdown. MinHook keeps these four alive for the life of the process. Two of
 // them also straddle the aligned word that VISE's entry hook requires.
-static bool install_bank_hooks() {
+//
+// Where they go depends on the runner. With Vodka's Legacy renderer and others,
+// the title's own functions are hooked right away. The Native renderer writes a
+// jump to its own code over them, after the plugins have loaded and right before
+// the title starts. Changing the title's functions before that either stops
+// Vodka or is overwritten without a word, and the title would then see and use
+// the other pages' containers. So nothing of the title is touched there: once
+// Vodka's jumps are in place, the functions they lead to are hooked instead.
+// That also leaves the jumps as VISE needs them for the scripts' save records:
+//   title -> VISE -> create() -> Vodka
+// and VISE sees the title's own names on every page.
+static bool fail_closed(const char* reason);
+static bool fail_safe(const char* reason);
+static SRWLOCK bank_lock = SRWLOCK_INIT;
+static HMODULE bank_runner=nullptr;             // set once at startup; null: the title's functions are hooked
+enum class Bank { waiting, found, no_create };
+
+// MinHook suspends the other threads, and so does VISE: two at once could
+// suspend each other for good. This is VISE's own lock for that.
+struct PatchTurn {
+    HANDLE lock=nullptr;
+    bool mine=false;
+    PatchTurn() {
+        wchar_t name[64];
+        _snwprintf_s(name,64,_TRUNCATE,L"Local\\VISE.HookPatch.%08lX",GetCurrentProcessId());
+        lock=CreateMutexW(nullptr,FALSE,name);
+        const DWORD got=lock ? WaitForSingleObject(lock,5000) : WAIT_FAILED;
+        mine=got==WAIT_OBJECT_0 || got==WAIT_ABANDONED;
+        if (!mine) log("VISE's patch lock was not available");
+    }
+    ~PatchTurn() { if (mine) ReleaseMutex(lock); if (lock) CloseHandle(lock); }
+};
+// A null target is left alone.
+static bool hook_bank(void* const (&targets)[4]) {
+    const PatchTurn turn;
     if (MH_Initialize()!=MH_OK) { log("MinHook initialization failed"); return false; }
-    for (const auto& hook : bank_hooks) {
-        void* address=reinterpret_cast<void*>(base+hook.rva);
-        auto status=MH_CreateHook(address,hook.detour,hook.original);
-        if (status==MH_OK) status=MH_QueueEnableHook(address);
-        if (status!=MH_OK) { log("MinHook %s failed %d",hook.name,status); return false; }
+    for (unsigned i=0; i<4; ++i) {
+        if (!targets[i]) continue;
+        auto status=MH_CreateHook(targets[i],bank_hooks[i].detour,bank_hooks[i].original);
+        if (status==MH_OK) status=MH_QueueEnableHook(targets[i]);
+        if (status!=MH_OK) { log("MinHook %s failed %d",bank_hooks[i].name,status); return false; }
     }
     const auto status=MH_ApplyQueued();
     if (status!=MH_OK) { log("MinHook activation failed %d",status); return false; }
+    return true;
+}
+static bool hook_title() {
+    void* targets[4]{};
+    for (unsigned i=0; i<4; ++i) targets[i]=reinterpret_cast<void*>(base+bank_hooks[i].rva);
+    return hook_bank(targets);
+}
+// The place a title function jumps to, or 0 if it does not begin with a jump.
+static uintptr_t jump_from(unsigned rva) {
+    unsigned char code[5]{}; int32_t displacement=0;
+    if (!copy_game_memory(code,base+rva,sizeof(code)) || code[0]!=0xe9) return 0;
+    memcpy(&displacement,code+1,4);
+    return base+rva+5+static_cast<intptr_t>(displacement);
+}
+// Vodka's function behind a jump: straight, or through one relay near the title.
+static void* runner_function(uintptr_t to) {
+    static const unsigned char relay[6]={0xff,0x25,0,0,0,0};
+    unsigned char code[14]{};
+    if (!to || !copy_game_memory(code,to,sizeof(code))) return nullptr;
+    if (!memcmp(code,relay,6)) memcpy(&to,code+6,8);
+    HMODULE owner=nullptr;
+    const bool known=GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(to),&owner)!=FALSE;
+    return known && owner==bank_runner ? reinterpret_cast<void*>(to) : nullptr;
+}
+// VISE looks every 50 ms and may have put itself in front of create already.
+// Vodka hands out its relays in the order of its table, one size each, and VISE
+// leaves these three neighbors alone: info, containers, create, close, blobs.
+static void* create_behind_vise() {
+    const uintptr_t info_at=jump_from(0x55df588), containers_at=jump_from(0x55df62c), blobs_at=jump_from(0x55df7bc);
+    const uintptr_t size=containers_at-info_at;
+    unsigned char code[2]{};
+    if (!size || size>256 || blobs_at-containers_at!=3*size) return nullptr;
+    if (!copy_game_memory(code,containers_at+size,2) || code[0]!=0xff || code[1]!=0x25) return nullptr;
+    void* const found=runner_function(containers_at+size);
+    return found==runner_function(info_at) || found==runner_function(containers_at) || found==runner_function(blobs_at) ? nullptr : found;
+}
+static Bank find_bank(void* (&targets)[4]) {
+    bool create_hidden=false;
+    for (unsigned i=0; i<4; ++i) {
+        const auto& hook=bank_hooks[i];
+        unsigned char code[5]{};
+        // The jump's first byte can be there before its destination.
+        if (!copy_game_memory(code,base+hook.rva,sizeof(code)) || code[0]!=0xe9 || !memcmp(code+1,hook.bytes+1,4)) return Bank::waiting;
+        targets[i]=runner_function(jump_from(hook.rva));
+        if (targets[i]) continue;
+        if (hook.rva!=0x55df6c0) return Bank::waiting;
+        create_hidden=true;
+    }
+    if (!create_hidden) return Bank::found;
+    targets[2]=create_behind_vise();
+    log("another hook is in front of create; Vodka's function %s",targets[2] ? "found behind it" : "not found");
+    return targets[2] ? Bank::found : Bank::no_create;
+}
+// `last`: the title is about to list its saves, so this is the last moment.
+static void take_bank(bool last) {
+    AcquireSRWLockExclusive(&bank_lock);
+    if (!bank_open.load()) {
+        void* targets[4]{};
+        const Bank bank=find_bank(targets);
+        if (bank!=Bank::waiting) {
+            if (!hook_bank(targets)) fail_closed("The save functions could not be hooked");
+            log("Vodka Native: save functions hooked behind its jumps%s",last ? " (by the first list)" : "");
+            if (bank==Bank::no_create) { // other pages stay hidden, and only page 1 is ever used
+                ready.store(false);
+                fail_safe("The function that opens a save could not be found.");
+            }
+            bank_open.store(true);
+        } else if (last) {
+            // This runner kept the title's functions: they can be hooked as usual.
+            if (!verified(base,bank_hooks) || !hook_title()) fail_closed("The save functions could not be hooked");
+            log("the runner kept the title's save functions; hooked there");
+            bank_open.store(true);
+        }
+    }
+    ReleaseSRWLockExclusive(&bank_lock);
+}
+static DWORD WINAPI bank_thread(void*) {
+    // Ahead of VISE's look every 50 ms. Shaders can take minutes before this.
+    const HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    while (!bank_open.load()) {
+        take_bank(false);
+        LARGE_INTEGER due; due.QuadPart=-5000; // 0.5 ms
+        if (!timer || !SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE) || WaitForSingleObject(timer,1000)!=WAIT_OBJECT_0) Sleep(1);
+    }
+    if (timer) CloseHandle(timer);
+    return 0;
+}
+// The title's own functions, or on Vodka Native its jumps, if it was faster.
+static bool bank_known() {
+    bank_runner=GetModuleHandleW(L"hustler_game.dll");
+    for (unsigned i=0; bank_runner && i<4; ++i)
+        if (read<unsigned char>(base+bank_hooks[i].rva)==0xe9) return true;
+    return verified(base,bank_hooks);
+}
+static bool install_bank_hooks() {
+    if (bank_runner) {
+        // Without the thread the first list does it, see enumerate().
+        const HANDLE thread=CreateThread(nullptr,0,bank_thread,nullptr,0,nullptr);
+        if (thread) CloseHandle(thread);
+        log("Vodka Native: waiting for its save functions");
+        return true;
+    }
+    if (!hook_title()) return false;
+    bank_open.store(true);
     log("MinHook containers, info, create and erase installed");
     return true;
 }
@@ -989,7 +1165,7 @@ static bool open_profile() {
     if (!persist_page(initial)) return false;
     initial_page_pending=initial;
     active_page.store(1); requested_page.store(1); displayed_page.store(1);
-    log("More Save Slots 1.1.2: %u pages, saved page %u pending enumeration",page_count,initial);
+    log("More Save Slots 1.1.3: %u pages, saved page %u pending enumeration",page_count,initial);
     return true;
 }
 static HANDLE input_stop=nullptr, input_thread=nullptr;
@@ -1117,7 +1293,7 @@ bool SavePagesStart(const vise_host_api_v1* host) {
     if (host->target_image(host->ctx,&target)!=VISE_OK || !target.base_address)
         return fail_closed("VISE did not report the game image");
     base=static_cast<uintptr_t>(target.base_address);
-    if (!verified(base,bank_hooks)) return fail_closed("This game version is not supported");
+    if (!bank_known()) return fail_closed("This game version is not supported");
     if (!install_bank_hooks()) return fail_closed("The save functions could not be hooked");
 
     if (!profile) return fail_safe("The data folder could not be read or written.");
@@ -1136,7 +1312,7 @@ bool SavePagesStart(const vise_host_api_v1* host) {
     }
     ready.store(true);
     ReleaseSRWLockExclusive(&page_lock);
-    log("all eighteen hooks active (14 VISE + 4 MinHook), base=%p active page=%u",reinterpret_cast<void*>(base),active_page.load());
+    log("all eighteen hooks active (14 VISE + 4 MinHook%s), base=%p active page=%u",bank_open.load() ? "" : " once Vodka is ready",reinterpret_cast<void*>(base),active_page.load());
     return true;
 }
 
